@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>StowFlex Lead Engine</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="connect" class="connect" hidden>
+  <form id="connect-form" class="connect-card" autocomplete="off">
+    <div class="brand"><span class="logo">SF</span><div><strong>StowFlex</strong><span>Lead Engine</span></div></div>
+    <h1>Connect to your lead sheet</h1>
+    <p class="muted">Paste the Apps Script web app URL and the access token from setup. Both stay in this browser only and are never part of this page's code.</p>
+    <label>Web app URL<input id="api-url" type="url" required placeholder="https://script.google.com/macros/s/…/exec"></label>
+    <label>Access token<input id="api-token" type="password" required placeholder="From the setup log"></label>
+    <button class="btn primary" type="submit">Connect</button>
+    <p id="connect-error" class="error" hidden></p>
+    <p class="muted small"><a href="?demo=1">Open with demo data</a> to look around without connecting.</p>
+  </form>
+</div>
+
+<div id="app" class="app" hidden>
+  <aside class="nav">
+    <div class="brand"><span class="logo">SF</span><div><strong>StowFlex</strong><span>Lead Engine</span></div></div>
+    <nav id="nav">
+      <a data-view="overview">Overview</a>
+      <a data-view="Manufacturers">Manufacturers</a>
+      <a data-view="Distributors">Distributors</a>
+      <a data-view="E-commerce & D2C">E-commerce &amp; D2C</a>
+      <a data-view="all">All prospects</a>
+      <a data-view="interested">Interested leads</a>
+      <a data-view="history">Discovery history</a>
+      <a data-view="settings">Settings</a>
+    </nav>
+    <div class="nav-foot muted small" id="nav-foot"></div>
+  </aside>
+  <div class="main">
+    <header class="top">
+      <div>
+        <h2 id="view-title">Overview</h2>
+        <div id="status-line" class="muted small"></div>
+      </div>
+      <div class="controls">
+        <button id="btn-approve" class="btn primary">Approve today</button>
+        <button id="btn-run" class="btn">Run a batch now</button>
+        <button id="btn-pause" class="btn">Pause discovery</button>
+        <button id="btn-refresh" class="btn ghost" title="Reload from the sheet">Refresh</button>
+      </div>
+    </header>
+    <div id="banner" class="banner" hidden></div>
+    <main id="view"></main>
+  </div>
+</div>
+
+<div id="drawer" class="drawer" hidden>
+  <div class="drawer-card" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <button class="btn ghost close" id="drawer-close" aria-label="Close">Close</button>
+    <div id="drawer-body"></div>
+  </div>
+</div>
+<div id="tip" class="tip" hidden></div>
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

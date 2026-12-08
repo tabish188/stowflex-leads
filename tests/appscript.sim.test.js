@@ -1,0 +1,157 @@
+// Runs apps-script/Code.gs end to end in Node with in-memory stand-ins for
+// SpreadsheetApp, UrlFetchApp and friends, fetching REAL Google News RSS.
+//   node tests/appscript.sim.test.js
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+const crypto = require('crypto');
+
+// ── Fake Google services ──
+class Range {
+  constructor(sh, r, c, nr, nc) { Object.assign(this, { sh, r, c, nr, nc }); }
+  getValues() {
+    const out = [];
+    for (let i = 0; i < this.nr; i++) {
+      const row = this.sh.data[this.r - 1 + i] || [];
+      out.push(Array.from({ length: this.nc }, (_, j) => (row[this.c - 1 + j] === undefined ? '' : row[this.c - 1 + j])));
+    }
+    return out;
+  }
+  setValues(v) { v.forEach((row, i) => row.forEach((x, j) => this.sh.set(this.r + i, this.c + j, x))); return this; }
+  setValue(x) { this.sh.set(this.r, this.c, x); return this; }
+  setFontWeight() { return this; }
+  setBackground() { return this; }
+}
+class Sheet {
+  constructor(name) { this.name = name; this.data = []; this.hidden = false; }
+  set(r, c, v) { while (this.data.length < r) this.data.push([]); const row = this.data[r - 1]; while (row.length < c) row.push(''); row[c - 1] = v; }
+  getLastRow() { let n = this.data.length; while (n && this.data[n - 1].every((x) => x === '')) n--; return n; }
+  getLastColumn() { return Math.max(0, ...this.data.map((r) => r.length)); }
+  getRange(r, c, nr, nc) { return new Range(this, r, c, nr || 1, nc || 1); }
+  getDataRange() { return new Range(this, 1, 1, this.getLastRow(), this.getLastColumn()); }
+  appendRow(row) { const r = this.getLastRow() + 1; row.forEach((v, j) => this.set(r, j + 1, v)); }
+  setFrozenRows() {}
+  hideSheet() { this.hidden = true; }
+}
+const sheets = {};
+const ss = {
+  getSheetByName: (n) => sheets[n] || null,
+  insertSheet: (n) => (sheets[n] = new Sheet(n)),
+  getSheets: () => Object.values(sheets),
+  deleteSheet: (s) => { delete sheets[s.name]; },
+};
+const props = {};
+const cache = {};
+const mails = [];
+const fmt = (d, tz, f) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(d).map((x) => [x.type, x.value]));
+  return f.replace('yyyy', p.year).replace('MM', p.month).replace('dd', p.day).replace('HH', p.hour).replace('mm', p.minute).replace('ss', p.second).replace(/^H$/, String(Number(p.hour)));
+};
+const resp = (url) => {
+  const hit = cache[url];
+  if (!hit) throw new Error('not prefetched: ' + url);
+  return { getResponseCode: () => hit.status, getContentText: () => hit.text };
+};
+const ctx = {
+  SpreadsheetApp: { getActive: () => ss },
+  UrlFetchApp: { fetchAll: (reqs) => reqs.map((r) => resp(r.url)), fetch: (url) => resp(url) },
+  Utilities: { formatDate: fmt, getUuid: () => crypto.randomUUID(), sleep: () => {} },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] || null, setProperty: (k, v) => { props[k] = v; }, deleteProperty: (k) => { delete props[k]; } }) },
+  LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
+  ContentService: { createTextOutput: (s) => ({ text: s, setMimeType() { return this; } }), MimeType: { JSON: 'json' } },
+  ScriptApp: {
+    getProjectTriggers: () => [], deleteTrigger: () => {},
+    newTrigger: () => { const t = { timeBased: () => t, atHour: () => t, everyDays: () => t, everyHours: () => t, inTimezone: () => t, create: () => t }; return t; },
+  },
+  Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.test' }) },
+  MailApp: { sendEmail: (to, subject) => mails.push({ to, subject }) },
+  Logger: { log: () => {} },
+  console,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', 'Code.gs'), 'utf8'), ctx);
+const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).text);
+
+(async () => {
+  // Prefetch every search the day can run, so the synchronous fakes can serve them.
+  const queries = vm.runInContext('buildQueries(["Bangalore","Chennai","Hyderabad","Coimbatore","Mumbai","Pune","Delhi NCR"], 45)', ctx);
+  for (const q of queries) {
+    const url = vm.runInContext('newsUrl', ctx)(q);
+    await new Promise((ok) => setTimeout(ok, 1200));
+    let r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (StowFlex lead research)' } });
+    if (r.status === 429) { await new Promise((ok) => setTimeout(ok, 5000)); r = await fetch(url); }
+    cache[url] = { status: r.status, text: await r.text() };
+  }
+
+  const token = ctx.setup();
+  assert.ok(token && token.length >= 32, 'token issued');
+  for (const t of ['Manufacturers', 'Distributors', 'E-commerce & D2C', 'Interested Leads', 'Daily Summary', 'Discovery History', 'Settings', '_Articles']) {
+    assert.ok(sheets[t], 'tab ' + t);
+  }
+  assert.ok(sheets._Articles.hidden, '_Articles hidden');
+
+  assert.strictEqual(post({ token: 'wrong', action: 'data' }).error, 'Unauthorized');
+  assert.match(post({ token, action: 'runBatch' }).error, /Approve/);
+
+  // Hourly trigger does nothing before approval.
+  ctx.hourlyDiscovery();
+  assert.strictEqual(sheets['Discovery History'].getLastRow(), 1, 'nothing ran before approval');
+  // Morning reminder goes to the owner.
+  ctx.morningPrompt();
+  assert.strictEqual(mails.length, 1);
+
+  assert.ok(post({ token, action: 'approve' }).ok);
+  ctx.morningPrompt();
+  assert.strictEqual(mails.length, 1, 'no reminder once approved');
+
+  const r1 = post({ token, action: 'runBatch' });
+  assert.ok(r1.ok, JSON.stringify(r1));
+  let data = post({ token, action: 'data' });
+  const count = () => Object.values(post({ token, action: 'data' }).leads).reduce((n, t) => n + t.length, 0);
+  const after1 = count();
+  assert.strictEqual(data.state.cursor, 15);
+  console.log('Batch 1:', r1.message);
+
+  // Run the rest of the day; no company may appear twice.
+  let r;
+  do { r = post({ token, action: 'runBatch' }); console.log('Batch:', r.message || r.error); } while (r.ok && !r.done);
+  data = post({ token, action: 'data' });
+  const all = Object.values(data.leads).flat();
+  const names = all.map((l) => vm.runInContext('normalizeName', ctx)(l.Company));
+  assert.strictEqual(new Set(names).size, names.length, 'no duplicate companies');
+  assert.ok(all.every((l) => /^https?:\/\//.test(l['Evidence URL'])), 'every lead has an evidence URL');
+  assert.ok(all.every((l) => l['Signal Type'] && l['Buying Signal']), 'every lead has a signal');
+  assert.ok(all.length >= after1);
+  const done = post({ token, action: 'runBatch' });
+  assert.ok(done.done, 'day finished: ' + JSON.stringify(done));
+
+  // A second day re-reads the same news: nothing new, nothing duplicated.
+  vm.runInContext('setSetting_("cursor_date", "2000-01-01")', ctx);
+  do { r = post({ token, action: 'runBatch' }); } while (r.ok && !r.done);
+  assert.strictEqual(count(), all.length, 'same news again adds no lead');
+
+  // Dashboard and bridge edits.
+  const lead = all[0];
+  assert.ok(post({ token, action: 'updateLead', leadId: lead['Lead ID'], fields: { 'Qualification': 'Qualified', 'Business Email': 'x@y.z' } }).ok);
+  let again = Object.values(post({ token, action: 'data' }).leads).flat().find((l) => l['Lead ID'] === lead['Lead ID']);
+  assert.strictEqual(again.Qualification, 'Qualified');
+  assert.strictEqual(again['Business Email'], '', 'dashboard cannot write contact fields');
+  assert.ok(post({ token, action: 'bridgeUpdate', updates: [{ leadId: lead['Lead ID'], fields: { 'Website': 'https://example.in', 'Domain': 'https://www.Example.in/', 'Outreach Status': 'Interested' } }] }).ok);
+  data = post({ token, action: 'data' });
+  again = Object.values(data.leads).flat().find((l) => l['Lead ID'] === lead['Lead ID']);
+  assert.strictEqual(again.Domain, 'example.in');
+  assert.strictEqual(data.interested.length, 1, 'Interested lead copied to its tab');
+  assert.ok(post({ token, action: 'pending' }).leads.every((l) => l['Lead ID'] !== lead['Lead ID'] || !l['Sellbird ID']));
+  assert.strictEqual(post({ token, action: 'updateSetting', key: 'approved_date', value: 'x' }).ok, false, 'approval not editable as a setting');
+  assert.ok(post({ token, action: 'pause' }).ok);
+  assert.match(post({ token, action: 'runBatch' }).error, /paused/);
+
+  const summary = data.summary[0];
+  const bySeg = {};
+  Object.entries(data.leads).forEach(([t, rows]) => { bySeg[t] = rows.length; });
+  console.log('Leads per tab:', bySeg);
+  console.log('Daily Summary:', summary);
+  console.log('Discovery History rows:', data.history.length);
+  console.log('All Apps Script simulation checks passed.');
+})().catch((e) => { console.error(e); process.exit(1); });

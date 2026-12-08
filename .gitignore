@@ -1,0 +1,7 @@
+.env
+bridge/.env
+bridge/.bridge-state.json
+tests/live-sample.json
+__pycache__/
+*.pyc
+tests/mock-sheet-after.json

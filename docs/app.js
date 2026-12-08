@@ -1,0 +1,392 @@
+/* StowFlex Lead Engine dashboard. Static: no keys in this file.
+ * The Apps Script URL and token are typed in once and kept in localStorage. */
+(function () {
+  'use strict';
+
+  const LEAD_TABS = ['Manufacturers', 'Distributors', 'E-commerce & D2C'];
+  const LEAD_HEADERS = ['Lead ID', 'Company', 'Website', 'Domain', 'Segment', 'Industry', 'City',
+    'Company Size', 'Buying Signal', 'Signal Type', 'Evidence URL', 'Evidence Date', 'Source',
+    'Warehousing Need', 'StowFlex Service', 'Decision Maker', 'Title', 'Business Email', 'Email Status',
+    'Lead Score', 'Qualification', 'Outreach Status', 'First Discovered', 'Last Signal Date',
+    'Last Updated', 'Notes', 'Sellbird ID'];
+  const QUALIFICATION = ['New', 'New Signal', 'Needs Review', 'Qualified', 'Rejected'];
+  const OUTREACH = ['Not Contacted', 'Draft in Outbox', 'Sent', 'Replied', 'Interested', 'Not Interested'];
+  const STORE = 'stowflex-dashboard';
+  const DEMO = new URLSearchParams(location.search).has('demo');
+
+  const $ = (sel) => document.querySelector(sel);
+  const state = { cfg: load(), data: null, view: 'overview', filters: {}, sort: { key: 'Lead Score', dir: -1 } };
+
+  // ── Utilities ──
+  function load() { try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) { return {}; } }
+  function save() { localStorage.setItem(STORE, JSON.stringify(state.cfg)); }
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function safeUrl(u) { return /^https?:\/\//i.test(String(u || '')) ? String(u) : ''; }
+  function link(url, text) {
+    const u = safeUrl(url);
+    return u ? '<a href="' + esc(u) + '" target="_blank" rel="noopener noreferrer">' + esc(text || u) + '</a>' : esc(text || '');
+  }
+  function toast(msg) {
+    const t = $('#toast'); t.textContent = msg; t.hidden = false;
+    clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 3500);
+  }
+  function today() { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date()); }
+  function num(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
+  function pillClass(v) {
+    if (/^(Qualified|Interested|verified|Replied)$/i.test(v)) return 'good';
+    if (/^(New Signal|Needs Review|risky|guess|Draft in Outbox)$/i.test(v)) return 'warn';
+    if (/^(Rejected|invalid|Not Interested)$/i.test(v)) return 'bad';
+    return '';
+  }
+  function pill(v) { return v ? '<span class="pill ' + pillClass(v) + '">' + esc(v) + '</span>' : ''; }
+
+  // ── API ──
+  async function api(action, extra) {
+    if (DEMO) return demoApi(action, extra || {});
+    const res = await fetch(state.cfg.url, {
+      method: 'POST',
+      body: JSON.stringify(Object.assign({ token: state.cfg.token, action: action }, extra || {})),
+    });
+    if (!res.ok) throw new Error('The sheet answered HTTP ' + res.status);
+    const out = await res.json();
+    if (!out.ok) throw new Error(out.error || 'Request failed');
+    return out;
+  }
+  async function demoApi(action, extra) {
+    if (!state.demo) {
+      const r = await fetch('demo-data.json');
+      state.demo = await r.json();
+    }
+    const d = state.demo;
+    if (action === 'data') return JSON.parse(JSON.stringify(d));
+    if (action === 'approve') { d.state.approvedToday = true; return { ok: true, message: 'Demo: approved for today.' }; }
+    if (action === 'pause') { d.state.paused = true; return { ok: true, message: 'Demo: paused.' }; }
+    if (action === 'resume') { d.state.paused = false; return { ok: true, message: 'Demo: resumed.' }; }
+    if (action === 'runBatch') return { ok: true, message: 'Demo mode: no searches are run.' };
+    if (action === 'updateLead') {
+      LEAD_TABS.forEach((t) => d.leads[t].forEach((r) => { if (r['Lead ID'] === extra.leadId) Object.assign(r, extra.fields); }));
+      return { ok: true };
+    }
+    if (action === 'updateSetting') {
+      d.settings.forEach((s) => { if (s.Key === extra.key) s.Value = extra.value; });
+      return { ok: true };
+    }
+    return { ok: false, error: 'Not in demo' };
+  }
+
+  async function refresh(quiet) {
+    try {
+      state.data = await api('data');
+      render();
+      if (!quiet) toast('Up to date');
+    } catch (e) {
+      if (/Unauthorized/.test(e.message)) { showConnect('The token was refused. Check it and connect again.'); return; }
+      toast('Could not load: ' + e.message);
+    }
+  }
+
+  async function act(action, extra, okMsg) {
+    try {
+      const out = await api(action, extra);
+      toast(out.message || okMsg || 'Done');
+      await refresh(true);
+    } catch (e) { toast(e.message); }
+  }
+
+  // ── Data helpers ──
+  function allLeads() {
+    if (!state.data) return [];
+    return LEAD_TABS.flatMap((t) => (state.data.leads[t] || []).map((r) => Object.assign({ _tab: t }, r)));
+  }
+  function leadsFor(view) { return view === 'all' ? allLeads() : allLeads().filter((r) => r._tab === view); }
+
+  // ── Rendering ──
+  function render() {
+    const d = state.data;
+    if (!d) return;
+    document.querySelectorAll('#nav a').forEach((a) => {
+      a.classList.toggle('active', a.dataset.view === state.view);
+      const v = a.dataset.view;
+      let count = '';
+      if (LEAD_TABS.includes(v)) count = (d.leads[v] || []).length;
+      if (v === 'all') count = allLeads().length;
+      if (v === 'interested') count = (d.interested || []).length;
+      a.innerHTML = esc(a.dataset.label) + (count !== '' ? ' <span class="count">' + count + '</span>' : '');
+    });
+    const st = d.state || {};
+    $('#btn-approve').disabled = !!st.approvedToday;
+    $('#btn-approve').textContent = st.approvedToday ? 'Approved for today' : 'Approve today';
+    $('#btn-run').disabled = !st.approvedToday || st.paused;
+    $('#btn-pause').textContent = st.paused ? 'Resume discovery' : 'Pause discovery';
+    const progress = st.totalSearches ? Math.min(st.cursor, st.totalSearches) + ' of ' + st.totalSearches + ' searches done today' : '';
+    $('#status-line').textContent = [st.paused ? 'Discovery paused' : (st.approvedToday ? 'Approved for ' + st.today : 'Waiting for today\'s approval'), progress, st.lastRun ? 'Last batch ' + st.lastRun : ''].filter(Boolean).join(' · ');
+    const banner = $('#banner');
+    banner.hidden = true;
+    if (DEMO) { banner.hidden = false; banner.className = 'banner'; banner.textContent = 'Demo data from a real test sweep of Google News. Nothing you press here changes a sheet.'; }
+    else if (!st.approvedToday && st.approvalRequired && !st.paused) { banner.hidden = false; banner.className = 'banner warn'; banner.textContent = 'Discovery runs only after you approve today. Emails to prospects are approved separately in Sellbird.'; }
+    $('#nav-foot').textContent = DEMO ? 'Demo mode' : 'Synced ' + (d.now || '');
+
+    const titles = { overview: 'Overview', all: 'All prospects', interested: 'Interested leads', history: 'Discovery history', settings: 'Settings' };
+    $('#view-title').textContent = titles[state.view] || state.view;
+    const v = $('#view');
+    if (state.view === 'overview') v.innerHTML = overview();
+    else if (state.view === 'interested') v.innerHTML = simpleTable('interested', d.interested || [], ['Company', 'Segment', 'City', 'Contact', 'Email', 'Reply Summary', 'Reply Date', 'Next Step', 'Updated']);
+    else if (state.view === 'history') v.innerHTML = simpleTable('history', (d.history || []).slice().reverse(), ['Time', 'Trigger', 'Segment', 'City', 'Articles', 'New', 'Duplicates', 'Status', 'Error', 'Query']);
+    else if (state.view === 'settings') v.innerHTML = settingsView();
+    else v.innerHTML = leadView(state.view);
+    bindView();
+  }
+
+  function overview() {
+    const leads = allLeads();
+    const t = today();
+    const newToday = leads.filter((r) => String(r['First Discovered']).slice(0, 10) === t).length;
+    const qualified = leads.filter((r) => r.Qualification === 'Qualified').length;
+    const review = leads.filter((r) => /^(New|New Signal|Needs Review)$/.test(r.Qualification)).length;
+    const enrich = leads.filter((r) => !r.Website && r.Qualification !== 'Rejected').length;
+    const withEmail = leads.filter((r) => r['Email Status'] === 'verified').length;
+    const tiles = [
+      ['Total prospects', leads.length, 'across 3 segments'],
+      ['New today', newToday, t],
+      ['To review', review, 'New, New Signal, Needs Review'],
+      ['Qualified', qualified, 'marked by you'],
+      ['Verified emails', withEmail, enrich + ' awaiting Sellbird'],
+      ['Interested', (state.data.interested || []).length, 'from replies'],
+    ].map(([l, v, s]) => '<div class="tile"><div class="label">' + esc(l) + '</div><div class="value">' + esc(v) + '</div><div class="sub">' + esc(s) + '</div></div>').join('');
+
+    const count = (key, order) => {
+      const m = {};
+      leads.forEach((r) => { const k = r[key] || 'Unknown'; m[k] = (m[k] || 0) + 1; });
+      const keys = order ? order.filter((k) => m[k]).concat(Object.keys(m).filter((k) => !order.includes(k))) : Object.keys(m).sort((a, b) => m[b] - m[a]);
+      return keys.map((k) => [k, m[k]]);
+    };
+    const hbars = (rows) => {
+      if (!rows.length) return '<div class="empty">No leads yet</div>';
+      const max = Math.max.apply(null, rows.map((r) => r[1]));
+      return '<div class="hbars">' + rows.map(([k, n]) => '<div class="hbar" data-tip="' + esc(k + ': ' + n + ' leads') + '"><span>' + esc(k) + '</span><div class="track"><div class="fill" style="width:' + (100 * n / max).toFixed(1) + '%"></div></div><span class="num">' + n + '</span></div>').join('') + '</div>';
+    };
+    // Last 14 days of new leads, from Daily Summary.
+    const summary = {};
+    (state.data.summary || []).forEach((r) => { summary[String(r.Date).slice(0, 10)] = num(r['New Leads']); });
+    const days = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 864e5);
+      days.push(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d));
+    }
+    const maxDay = Math.max(1, ...days.map((d) => summary[d] || 0));
+    const vbars = '<div class="vbars">' + days.map((d) => {
+      const n = summary[d] || 0;
+      return '<div class="col" data-tip="' + esc(d + ': ' + n + ' new leads') + '"><div class="bar" style="height:' + (100 * n / maxDay).toFixed(1) + '%"></div></div>';
+    }).join('') + '</div><div class="vaxis">' + days.map((d, i) => '<span>' + (i % 2 === 0 ? esc(d.slice(8)) : '') + '</span>').join('') + '</div>';
+
+    const top = leads.filter((r) => r.Qualification !== 'Rejected').sort((a, b) => num(b['Lead Score']) - num(a['Lead Score'])).slice(0, 8);
+    const topRows = top.map((r) => '<tr class="clickable" data-lead="' + esc(r['Lead ID']) + '"><td class="num score">' + esc(r['Lead Score']) + '</td><td><strong>' + esc(r.Company) + '</strong><div class="sub">' + esc(r.Segment) + ' · ' + esc(r.City) + '</div></td><td class="signal">' + esc(r['Buying Signal']) + '<div class="sub">' + esc(r['Signal Type']) + ' · ' + esc(r['Evidence Date']) + '</div></td></tr>').join('');
+
+    return '<div class="tiles">' + tiles + '</div>' +
+      '<div class="grid2">' +
+      '<div class="card"><h3>Prospects by segment</h3>' + hbars(count('Segment', ['Manufacturer', 'Distributor', 'E-commerce & D2C'])) + '</div>' +
+      '<div class="card"><h3>Prospects by city</h3>' + hbars(count('City', ['Bangalore', 'Chennai', 'Hyderabad', 'Coimbatore', 'Mumbai', 'Pune', 'Delhi NCR'])) + '</div>' +
+      '<div class="card"><h3>New leads per day, last 14 days</h3>' + vbars + '</div>' +
+      '<div class="card"><h3>Prospects by signal</h3>' + hbars(count('Signal Type')) + '</div>' +
+      '</div>' +
+      '<div class="card"><h3>Highest-scoring prospects</h3>' + (topRows ? '<div class="table-wrap"><table><tbody>' + topRows + '</tbody></table></div>' : '<div class="empty">No leads yet. Approve today and run a batch.</div>') + '</div>';
+  }
+
+  function filterLeads(rows) {
+    const f = state.filters;
+    const q = (f.q || '').toLowerCase();
+    return rows.filter((r) => {
+      if (q && !LEAD_HEADERS.some((h) => String(r[h] || '').toLowerCase().includes(q))) return false;
+      if (f.city && r.City !== f.city) return false;
+      if (f.signal && r['Signal Type'] !== f.signal) return false;
+      if (f.qual && r.Qualification !== f.qual) return false;
+      if (f.outreach && r['Outreach Status'] !== f.outreach) return false;
+      if (f.email && r['Email Status'] !== f.email) return false;
+      if (f.min && num(r['Lead Score']) < num(f.min)) return false;
+      return true;
+    }).sort((a, b) => {
+      const k = state.sort.key;
+      const av = k === 'Lead Score' ? num(a[k]) : String(a[k] || '');
+      const bv = k === 'Lead Score' ? num(b[k]) : String(b[k] || '');
+      return (av > bv ? 1 : av < bv ? -1 : 0) * state.sort.dir;
+    });
+  }
+
+  function options(values, selected, blank) {
+    return '<option value="">' + esc(blank) + '</option>' + values.map((v) => '<option' + (v === selected ? ' selected' : '') + '>' + esc(v) + '</option>').join('');
+  }
+
+  function leadView(view) {
+    const rows = leadsFor(view);
+    const f = state.filters;
+    const uniq = (k) => Array.from(new Set(rows.map((r) => r[k]).filter(Boolean))).sort();
+    const shown = filterLeads(rows);
+    state.shown = shown;
+    const filters = '<div class="filters">' +
+      '<input type="search" id="f-q" placeholder="Search company, signal, contact…" value="' + esc(f.q || '') + '">' +
+      '<select id="f-city">' + options(uniq('City'), f.city, 'All cities') + '</select>' +
+      '<select id="f-signal">' + options(uniq('Signal Type'), f.signal, 'All signals') + '</select>' +
+      '<select id="f-qual">' + options(QUALIFICATION, f.qual, 'Any qualification') + '</select>' +
+      '<select id="f-outreach">' + options(OUTREACH, f.outreach, 'Any outreach') + '</select>' +
+      '<select id="f-email">' + options(['verified', 'risky', 'guess', 'invalid', 'not found'], f.email, 'Any email status') + '</select>' +
+      '<input type="number" id="f-min" min="0" max="100" placeholder="Min score" value="' + esc(f.min || '') + '" style="width:100px">' +
+      '<button class="btn" id="export">Export CSV (' + shown.length + ')</button>' +
+      '</div>';
+    const cols = [['Lead Score', 'Score'], ['Company', 'Company'], ['City', 'City'], ['Signal Type', 'Signal'], ['Buying Signal', 'Evidence'], ['StowFlex Service', 'Service'], ['Decision Maker', 'Contact'], ['Qualification', 'Qualification'], ['Outreach Status', 'Outreach']];
+    if (view === 'all') cols.splice(2, 0, ['Segment', 'Segment']);
+    const head = '<tr>' + cols.map(([k, l]) => '<th data-sort="' + esc(k) + '">' + esc(l) + (state.sort.key === k ? (state.sort.dir < 0 ? ' ↓' : ' ↑') : '') + '</th>').join('') + '</tr>';
+    const body = shown.map((r) => '<tr class="clickable" data-lead="' + esc(r['Lead ID']) + '">' + cols.map(([k]) => {
+      if (k === 'Lead Score') return '<td class="num score">' + esc(r[k]) + '</td>';
+      if (k === 'Company') return '<td><strong>' + esc(r.Company) + '</strong><div class="sub">' + (r.Website ? link(r.Website, r.Domain || r.Website) : 'website not found yet') + ' · ' + esc(r.Industry) + '</div></td>';
+      if (k === 'Buying Signal') return '<td class="signal">' + link(r['Evidence URL'], r['Buying Signal']) + '<div class="sub">' + esc(r.Source) + ' · ' + esc(r['Evidence Date']) + '</div></td>';
+      if (k === 'Decision Maker') return '<td>' + (r['Decision Maker'] ? esc(r['Decision Maker']) + '<div class="sub">' + esc(r.Title) + '</div><div class="sub">' + esc(r['Business Email']) + ' ' + pill(r['Email Status']) + '</div>' : '<span class="muted">not found yet</span>') + '</td>';
+      if (k === 'Qualification' || k === 'Outreach Status') return '<td>' + pill(r[k]) + '</td>';
+      return '<td>' + esc(r[k]) + '</td>';
+    }).join('') + '</tr>').join('');
+    return filters + '<div class="table-wrap">' + (shown.length ? '<table class="leads"><thead>' + head + '</thead><tbody>' + body + '</tbody></table>' : '<div class="empty">No prospects match.</div>') + '</div>';
+  }
+
+  function simpleTable(kind, rows, cols) {
+    const q = (state.filters['q_' + kind] || '').toLowerCase();
+    const shown = rows.filter((r) => !q || cols.some((c) => String(r[c] || '').toLowerCase().includes(q)));
+    state.shown = shown; state.shownCols = cols;
+    const body = shown.map((r) => '<tr>' + cols.map((c) => {
+      if (c === 'Status' || c === 'Error') return '<td>' + (c === 'Status' ? pill(r[c] === 'ok' ? '' : r[c]) || esc(r[c]) : esc(r[c])) + '</td>';
+      if (/^(Articles|New|Duplicates)$/.test(c)) return '<td class="num">' + esc(r[c]) + '</td>';
+      if (c === 'Query') return '<td class="sub" style="max-width:420px">' + esc(r[c]) + '</td>';
+      return '<td>' + esc(r[c]) + '</td>';
+    }).join('') + '</tr>').join('');
+    return '<div class="filters"><input type="search" id="f-simple" data-kind="' + esc(kind) + '" placeholder="Search…" value="' + esc(state.filters['q_' + kind] || '') + '"><button class="btn" id="export-simple">Export CSV (' + shown.length + ')</button></div>' +
+      '<div class="table-wrap">' + (shown.length ? '<table><thead><tr>' + cols.map((c) => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table>' : '<div class="empty">Nothing here yet.</div>') + '</div>';
+  }
+
+  const EDITABLE = ['cities', 'queries_per_batch', 'lookback_days', 'run_hours', 'resurface_after_days', 'min_score_qualified', 'notify_email', 'dashboard_url'];
+  function settingsView() {
+    const rows = (state.data.settings || []).filter((s) => !/^cursor_/.test(s.Key));
+    const body = rows.map((s) => {
+      const editable = EDITABLE.includes(s.Key);
+      return '<tr><td><strong>' + esc(s.Key) + '</strong><div class="sub">' + esc(s.Description) + '</div></td><td>' +
+        (editable ? '<input data-setting="' + esc(s.Key) + '" value="' + esc(s.Value) + '" style="width:100%">' : esc(s.Value)) +
+        '</td><td>' + (editable ? '<button class="btn small" data-save="' + esc(s.Key) + '">Save</button>' : '<span class="muted small">' + (/approv|paused/.test(s.Key) ? 'use the buttons above' : 'set in the sheet') + '</span>') + '</td></tr>';
+    }).join('');
+    return '<div class="card" style="margin-bottom:16px"><h3>Connection</h3><p class="muted">' + (DEMO ? 'Demo mode: not connected to a sheet.' : 'Connected to ' + esc((state.cfg.url || '').replace(/(macros\/s\/.{6}).*(\/exec)/, '$1…$2')) + '. The token is stored in this browser only.') + '</p><button class="btn" id="disconnect">' + (DEMO ? 'Leave demo' : 'Disconnect this browser') + '</button></div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>' + body + '</tbody></table></div>' +
+      '<p class="muted small">All times are Asia/Kolkata. The approval switch and the pause switch are the buttons at the top. Email sending is approved separately, in Sellbird\'s Outbox.</p>';
+  }
+
+  // ── Lead drawer ──
+  function openLead(id) {
+    const r = allLeads().find((x) => x['Lead ID'] === id);
+    if (!r) return;
+    const fields = ['Segment', 'Industry', 'City', 'Company Size', 'Signal Type', 'Evidence Date', 'Source', 'Warehousing Need', 'StowFlex Service', 'Decision Maker', 'Title', 'Business Email', 'Email Status', 'Lead Score', 'First Discovered', 'Last Signal Date', 'Last Updated', 'Lead ID'];
+    $('#drawer-body').innerHTML =
+      '<h3 id="drawer-title">' + esc(r.Company) + '</h3>' +
+      '<div class="muted">' + (r.Website ? link(r.Website) : 'Website not found yet') + '</div>' +
+      '<div class="card" style="margin-top:16px"><div class="small muted">Buying signal</div><div style="margin:4px 0 6px">' + esc(r['Buying Signal']) + '</div>' + link(r['Evidence URL'], 'Open the evidence') + '</div>' +
+      '<dl class="kv">' + fields.map((f) => '<dt>' + esc(f) + '</dt><dd>' + (f === 'Email Status' ? pill(r[f]) : esc(r[f])) + '</dd>').join('') + '</dl>' +
+      '<label>Qualification<select id="d-qual">' + QUALIFICATION.map((q) => '<option' + (q === r.Qualification ? ' selected' : '') + '>' + esc(q) + '</option>').join('') + '</select></label>' +
+      '<label style="margin-top:10px">Outreach status<select id="d-out">' + OUTREACH.map((q) => '<option' + (q === r['Outreach Status'] ? ' selected' : '') + '>' + esc(q) + '</option>').join('') + '</select></label>' +
+      '<label style="margin-top:10px">Notes<textarea id="d-notes">' + esc(r.Notes) + '</textarea></label>' +
+      '<div class="row-actions"><button class="btn primary" id="d-save">Save</button><button class="btn" id="d-qualify">Mark qualified</button><button class="btn" id="d-reject">Reject</button></div>' +
+      '<p class="muted small">Marking a lead Interested adds it to Interested leads. Nothing here sends an email.</p>';
+    $('#drawer').hidden = false;
+    const saveWith = (fields) => act('updateLead', { leadId: id, fields: fields }, 'Saved').then(() => { $('#drawer').hidden = true; });
+    $('#d-save').onclick = () => saveWith({ 'Qualification': $('#d-qual').value, 'Outreach Status': $('#d-out').value, 'Notes': $('#d-notes').value });
+    $('#d-qualify').onclick = () => saveWith({ 'Qualification': 'Qualified' });
+    $('#d-reject').onclick = () => saveWith({ 'Qualification': 'Rejected' });
+  }
+
+  // ── CSV ──
+  function csvCell(v) {
+    let s = String(v == null ? '' : v);
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; // never a formula in a spreadsheet
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  function download(name, cols, rows) {
+    const text = '﻿' + [cols.join(',')].concat(rows.map((r) => cols.map((c) => csvCell(r[c])).join(','))).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8' }));
+    a.download = name + '-' + today() + '.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  // ── Events ──
+  function bindView() {
+    const v = $('#view');
+    v.querySelectorAll('[data-lead]').forEach((tr) => { tr.onclick = (e) => { if (e.target.closest('a')) return; openLead(tr.dataset.lead); }; });
+    v.querySelectorAll('th[data-sort]').forEach((th) => {
+      th.onclick = () => {
+        const k = th.dataset.sort;
+        state.sort = state.sort.key === k ? { key: k, dir: -state.sort.dir } : { key: k, dir: k === 'Lead Score' ? -1 : 1 };
+        render();
+      };
+    });
+    const bindFilter = (id, key) => {
+      const el = $(id);
+      if (!el) return;
+      el.oninput = () => {
+        state.filters[key] = el.value;
+        const pos = el.selectionStart;
+        render();
+        const again = $(id);
+        if (again && again.type === 'search') { again.focus(); try { again.setSelectionRange(pos, pos); } catch (e) { /* number inputs */ } }
+      };
+    };
+    [['#f-q', 'q'], ['#f-city', 'city'], ['#f-signal', 'signal'], ['#f-qual', 'qual'], ['#f-outreach', 'outreach'], ['#f-email', 'email'], ['#f-min', 'min']].forEach(([id, k]) => bindFilter(id, k));
+    const simple = $('#f-simple');
+    if (simple) bindFilter('#f-simple', 'q_' + simple.dataset.kind);
+    const ex = $('#export');
+    if (ex) ex.onclick = () => download('stowflex-' + (state.view === 'all' ? 'all-prospects' : state.view.toLowerCase().replace(/[^a-z]+/g, '-')), LEAD_HEADERS, state.shown);
+    const exs = $('#export-simple');
+    if (exs) exs.onclick = () => download('stowflex-' + state.view, state.shownCols, state.shown);
+    v.querySelectorAll('[data-save]').forEach((b) => {
+      b.onclick = () => act('updateSetting', { key: b.dataset.save, value: v.querySelector('[data-setting="' + b.dataset.save + '"]').value }, 'Setting saved');
+    });
+    const dc = $('#disconnect');
+    if (dc) dc.onclick = () => {
+      if (DEMO) { location.href = location.pathname; return; }
+      state.cfg = {}; save(); location.reload();
+    };
+    v.querySelectorAll('[data-tip]').forEach((el) => {
+      el.onmousemove = (e) => { const t = $('#tip'); t.textContent = el.dataset.tip; t.hidden = false; t.style.left = (e.clientX + 12) + 'px'; t.style.top = (e.clientY + 12) + 'px'; };
+      el.onmouseleave = () => { $('#tip').hidden = true; };
+    });
+  }
+
+  function showConnect(err) {
+    $('#app').hidden = true; $('#connect').hidden = false;
+    $('#api-url').value = state.cfg.url || '';
+    const e = $('#connect-error'); e.hidden = !err; e.textContent = err || '';
+  }
+
+  function start() {
+    document.querySelectorAll('#nav a').forEach((a) => { a.dataset.label = a.textContent; a.onclick = () => { state.view = a.dataset.view; state.filters = {}; render(); }; });
+    $('#btn-approve').onclick = () => act('approve');
+    $('#btn-run').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Searching…'; act('runBatch').finally(() => { e.target.textContent = 'Run a batch now'; }); };
+    $('#btn-pause').onclick = () => act(state.data && state.data.state.paused ? 'resume' : 'pause');
+    $('#btn-refresh').onclick = () => refresh();
+    $('#drawer-close').onclick = () => { $('#drawer').hidden = true; };
+    $('#drawer').onclick = (e) => { if (e.target.id === 'drawer') $('#drawer').hidden = true; };
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#drawer').hidden = true; });
+    $('#connect-form').onsubmit = async (e) => {
+      e.preventDefault();
+      state.cfg = { url: $('#api-url').value.trim(), token: $('#api-token').value.trim() };
+      if (!/^https:\/\/script\.google(usercontent)?\.com\//.test(state.cfg.url)) { showConnect('That is not an Apps Script web app URL.'); return; }
+      try {
+        state.data = await api('data');
+        save();
+        $('#connect').hidden = true; $('#app').hidden = false; render();
+      } catch (err) { showConnect('Could not connect: ' + err.message); }
+    };
+    if (DEMO || (state.cfg.url && state.cfg.token)) {
+      $('#app').hidden = false;
+      refresh(true);
+    } else {
+      showConnect();
+    }
+  }
+  start();
+})();
