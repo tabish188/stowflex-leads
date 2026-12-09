@@ -61,6 +61,7 @@ const ss = {
 const props = {};
 const cache = {};
 const mails = [];
+const triggers = [];
 // Fake Gmail: sent threads, and replies the test adds to them.
 const gmail = { sent: [], threads: {} };
 const GmailApp = {
@@ -91,8 +92,8 @@ const ctx = {
   LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
   ContentService: { createTextOutput: (s) => ({ text: s, setMimeType() { return this; } }), MimeType: { JSON: 'json' } },
   ScriptApp: {
-    getProjectTriggers: () => [], deleteTrigger: () => {},
-    newTrigger: () => { const t = { timeBased: () => t, atHour: () => t, everyDays: () => t, everyHours: () => t, inTimezone: () => t, create: () => t }; return t; },
+    getProjectTriggers: () => triggers.slice(), deleteTrigger: (t) => { triggers.splice(triggers.indexOf(t), 1); },
+    newTrigger: (fn) => { const t = { timeBased: () => t, atHour: () => t, everyDays: () => t, everyHours: () => t, after: () => t, inTimezone: () => t, getHandlerFunction: () => fn, create: () => { triggers.push(t); return t; } }; return t; },
   },
   Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.test' }) },
   MailApp: { sendEmail: (to, subject) => mails.push({ to, subject }) },
@@ -106,7 +107,8 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
 
 (async () => {
   // Prefetch every search the day can run, so the synchronous fakes can serve them.
-  const queries = vm.runInContext('buildQueries(["Bangalore","Chennai","Hyderabad","Coimbatore","Mumbai","Pune","Delhi NCR","Kolkata"], 45)', ctx);
+  const CITIES8 = '["Bangalore","Chennai","Hyderabad","Coimbatore","Mumbai","Pune","Delhi NCR","Kolkata"]';
+  const queries = vm.runInContext('buildQueries(' + CITIES8 + ', 45).concat(buildQueries(' + CITIES8 + ', 45, EXTRA_QUERIES))', ctx);
   for (const q of queries) {
     const url = vm.runInContext('newsUrl', ctx)(q);
     await new Promise((ok) => setTimeout(ok, 1200));
@@ -152,8 +154,11 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
   console.log('Batch 1:', r1.message);
 
   // Run the rest of the day; no company may appear twice.
+  assert.ok(triggers.some((t) => t.getHandlerFunction() === 'contactSweep') || vm.runInContext('contactCandidates_().length', ctx) === 0, 'contacts continue in the background');
+  // The hourly schedule runs the rest of the day; no company may appear twice.
+  const scheduled = () => vm.runInContext('runBatch_("schedule")', ctx);
   let r;
-  do { r = post({ token, action: 'runBatch' }); console.log('Batch:', r.message || r.error); } while (r.ok && !r.done);
+  do { r = scheduled(); console.log('Batch:', r.message || r.error); } while (r.ok && !r.done);
   data = post({ token, action: 'data' });
   const all = Object.values(data.leads).flat();
   const names = all.map((l) => vm.runInContext('normalizeName', ctx)(l.Company));
@@ -161,13 +166,24 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
   assert.ok(all.every((l) => /^https?:\/\//.test(l['Evidence URL'])), 'every lead has an evidence URL');
   assert.ok(all.every((l) => l['Signal Type'] && l['Buying Signal']), 'every lead has a signal');
   assert.ok(all.length >= after1);
-  const done = post({ token, action: 'runBatch' });
-  assert.ok(done.done, 'day finished: ' + JSON.stringify(done));
+  assert.ok(scheduled().done, 'day finished');
+  // A press after the day is done searches the extra list instead of doing nothing.
+  const before = all.length;
+  const extra = post({ token, action: 'runBatch' });
+  assert.ok(extra.ok, JSON.stringify(extra));
+  console.log('Extra press:', extra.message);
+  assert.ok(Number(vm.runInContext('settings_()', ctx).extra_cursor) > 0, 'extra list advanced');
+  assert.ok(count() >= before);
+  ctx.contactSweep();
+  assert.match(String(vm.runInContext('settings_()', ctx).contact_sweep), /companies left|All companies checked/);
+  const fc = post({ token, action: 'findContacts' });
+  assert.ok(fc.ok && /background|already been checked/.test(fc.message), JSON.stringify(fc));
 
   // A second day re-reads the same news: nothing new, nothing duplicated.
   vm.runInContext('setSetting_("cursor_date", "2000-01-01")', ctx);
-  do { r = post({ token, action: 'runBatch' }); } while (r.ok && !r.done);
-  assert.strictEqual(count(), all.length, 'same news again adds no lead');
+  const beforeDay2 = count();
+  do { r = scheduled(); } while (r.ok && !r.done);
+  assert.strictEqual(count(), beforeDay2, 'same news again adds no lead');
 
   // Dashboard and bridge edits.
   const lead = all[0];

@@ -32,7 +32,7 @@ async function fetchPage(url) {
 }
 
 async function findSite(name) {
-  for (const d of H.domainGuesses(name).slice(0, 7)) {
+  for (const d of H.domainGuesses(name).slice(0, 12)) {
     const page = await fetchPage('https://' + d);
     if (!page) continue;
     const final = H.normalizeDomain(page.url);

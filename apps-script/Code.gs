@@ -76,6 +76,8 @@ const DEFAULT_SETTINGS = [
   ['dashboard_url', '', 'Link included in the reminder email.'],
   ['cursor_date', '', 'Internal: day of the current discovery cycle.'],
   ['cursor_index', '0', 'Internal: next search in today\'s cycle.'],
+  ['contact_sweep', '', 'Internal: progress of the background contact lookup.'],
+  ['extra_cursor', '0', 'Internal: next search in the extra list used by Run a batch now.'],
   ['last_run', '', 'Internal: result of the last batch.'],
 ];
 const EDITABLE_SETTINGS = [
@@ -114,6 +116,25 @@ const SEGMENT_QUERIES = [
   ['Manufacturer', '(MSME OR SME OR startup OR "small manufacturer") ("new unit" OR "new factory" OR "manufacturing unit" OR "expands capacity" OR "new plant")'],
   ['Manufacturer', '"SME IPO" (expansion OR "manufacturing unit" OR warehouse OR "new plant" OR capacity)'],
   ['Distributor', '(distributor OR wholesaler OR "super stockist" OR "FMCG distribution") (expands OR "new warehouse" OR godown OR "distribution centre")'],
+];
+
+// More searches, for each press of "Run a batch now" once the day's searches are done.
+// They rotate through every city and never repeat until the whole pool has run.
+const EXTRA_QUERIES = [
+  ['E-commerce & D2C', '(D2C OR "homegrown brand") ("Series A" OR raises OR funding) (snacks OR beverages OR skincare OR apparel OR "home decor" OR "pet food")'],
+  ['E-commerce & D2C', '("homegrown brand" OR D2C OR "Indian brand") ("first store" OR "flagship store" OR "experience centre" OR "quick commerce" OR Blinkit OR Zepto)'],
+  ['E-commerce & D2C', '(D2C OR startup OR brand) "Shark Tank India"'],
+  ['E-commerce & D2C', '("Amazon seller" OR "Flipkart seller" OR "online seller" OR "e-commerce seller") (expands OR growth OR warehouse)'],
+  ['Manufacturer', '(MSME OR "small scale") ("new facility" OR inaugurated OR "commences production" OR "production unit")'],
+  ['Manufacturer', '("food processing" OR spices OR dairy OR bakery) ("new unit" OR "new plant" OR expands OR capacity)'],
+  ['Manufacturer', '(garment OR textile OR apparel OR footwear) ("new unit" OR "manufacturing unit" OR expands) MSME'],
+  ['Manufacturer', '(packaging OR plastic OR "auto components" OR electrical) (MSME OR SME) (expansion OR "new plant")'],
+  ['Manufacturer', '("SME IPO" OR "NSE Emerge" OR "BSE SME") (listing OR raises OR proceeds)'],
+  ['Manufacturer', '(ayurvedic OR herbal OR cosmetics OR nutraceutical) (manufacturer OR brand) (expands OR "new unit" OR funding)'],
+  ['Distributor', '("FMCG distributor" OR dealer OR stockist OR "C&F agent") (appointed OR expands OR "new warehouse")'],
+  ['Distributor', '("cold storage" OR godown OR "warehouse space") (leases OR "takes up" OR "new") (brand OR startup OR company)'],
+  ['Distributor', '(exporter OR export) (MSME OR SME) ("new unit" OR expansion OR warehouse)'],
+  ['E-commerce & D2C', '(D2C OR MSME OR startup) hiring (warehouse OR "supply chain" OR "operations manager")'],
 ];
 
 // Ordered: the first matching rule names the signal.
@@ -451,9 +472,9 @@ function analyzeItem(item, query, now, lookbackDays, targetSize) {
 }
 
 /** Every (segment, city) search for one day, in a fixed order. */
-function buildQueries(cities, lookbackDays) {
+function buildQueries(cities, lookbackDays, templates) {
   const out = [];
-  for (const [segment, text] of SEGMENT_QUERIES) {
+  for (const [segment, text] of (templates || SEGMENT_QUERIES)) {
     for (const city of cities) {
       const cq = CITY_QUERY[city] || city;
       out.push({
@@ -509,8 +530,9 @@ function domainGuesses(name) {
   });
   const out = [];
   stems.forEach((st) => ['.com', '.in', '.co.in'].forEach((t) => out.push(st + t)));
-  if (stems.length) out.push(stems[0] + 'india.com');
-  return out;
+  if (stems.length) out.push(stems[0] + 'india.com', stems[0] + '.co', 'get' + stems[0] + '.com', 'the' + stems[0] + '.com');
+  if (full.length > 1) out.push(full.join('-') + '.com', full.join('-') + '.in');
+  return out.filter((d, i) => out.indexOf(d) === i);
 }
 
 /** The company's whole name, in order, appears in the page text ("India" optional). */
@@ -850,6 +872,7 @@ function hourlyDiscovery() {
   const s = settings_();
   if (String(s.discovery_paused).toUpperCase() === 'TRUE') return;
   if (!approvedToday_(s) || !withinRunHours_(s)) return;
+  migrateSettings_();
   const out = runBatch_('schedule');
   // Searches done for the day: keep finding contacts for leads that still lack them.
   if (out && out.done) withLock_(() => enrichLeads_(Math.max(Number(s.enrich_per_batch) || 0, 15), Date.now() + 270000));
@@ -888,7 +911,8 @@ function newLeadId_() {
     Math.random().toString(36).slice(2, 7).toUpperCase();
 }
 
-function runBatch_(trigger, maxQueries) {
+function runBatch_(trigger, maxQueries, opts) {
+  opts = opts || {};
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return { ok: false, error: 'A batch is already running.' };
   try {
@@ -898,13 +922,16 @@ function runBatch_(trigger, maxQueries) {
     const today = today_();
     const lookback = Number(s.lookback_days) || 45;
     const cities = String(s.cities || '').split(',').map((c) => c.trim()).filter(Boolean);
-    const queries = buildQueries(cities, lookback);
-    let cursor = s.cursor_date === today ? Number(s.cursor_index) || 0 : 0;
-    if (trigger !== 'test' && cursor >= queries.length) {
-      return { ok: true, done: true, message: 'Today\'s searches are all done.' };
+    const queries = buildQueries(cities, lookback, opts.extra ? EXTRA_QUERIES : null);
+    let cursor = opts.extra ? (Number(s.extra_cursor) || 0) % queries.length
+      : s.cursor_date === today ? Number(s.cursor_index) || 0 : 0;
+    if (!opts.extra && trigger !== 'test' && cursor >= queries.length) {
+      return { ok: true, done: true, fresh: 0, ids: [], message: 'Today\'s searches are all done.' };
     }
     const n = maxQueries || Number(s.queries_per_batch) || 15;
-    const batch = trigger === 'test' ? queries.slice(0, n) : queries.slice(cursor, cursor + n);
+    const batch = trigger === 'test' ? queries.slice(0, n)
+      : opts.extra ? queries.concat(queries).slice(cursor, cursor + Math.min(n, queries.length))
+      : queries.slice(cursor, cursor + n);
     const runId = 'R-' + Utilities.formatDate(now, TZ, 'yyyyMMdd-HHmmss');
 
     const seenSheet = sheet_('_Articles', ARTICLE_HEADERS);
@@ -936,7 +963,7 @@ function runBatch_(trigger, maxQueries) {
     const newLeads = { 'Manufacturers': [], 'Distributors': [], 'E-commerce & D2C': [] };
     const newArticles = [];
     const history = [];
-    const totals = { searches: 0, articles: 0, fresh: 0, dupes: 0, rejected: 0, errors: 0, bySeg: {} };
+    const totals = { searches: 0, articles: 0, fresh: 0, dupes: 0, rejected: 0, errors: 0, bySeg: {}, ids: [] };
 
     batch.forEach((q, i) => {
       const res = responses[i];
@@ -997,7 +1024,7 @@ function runBatch_(trigger, maxQueries) {
         };
         newLeads[tab].push(row);
         index.byName[nameKey] = { tab: tab, row: -1, pending: row, signalType: lead.signalType, lastSignal: row['Last Signal Date'], notes: '' };
-        h.New++; totals.fresh++;
+        h.New++; totals.fresh++; totals.ids.push(row['Lead ID']);
         totals.bySeg[lead.segment] = (totals.bySeg[lead.segment] || 0) + 1;
       }
       history.push(h);
@@ -1006,14 +1033,15 @@ function runBatch_(trigger, maxQueries) {
     Object.keys(newLeads).forEach((tab) => appendObjects_(tab, LEAD_HEADERS, newLeads[tab]));
     appendObjects_('_Articles', ARTICLE_HEADERS, newArticles);
     appendObjects_('Discovery History', HISTORY_HEADERS, history);
-    if (trigger !== 'test') {
+    if (opts.extra) setSetting_('extra_cursor', (cursor + batch.length) % queries.length);
+    else if (trigger !== 'test') {
       setSetting_('cursor_date', today);
       setSetting_('cursor_index', cursor + batch.length);
     }
     addToSummary_(today, s, totals);
     // Then find websites, emails and phones, within the time Apps Script allows.
     let contacts = { checked: 0, found: 0, emails: 0, people: 0 };
-    if (trigger !== 'test') {
+    if (trigger !== 'test' && !opts.noContacts) {
       const per = trigger === 'manual' ? 3 : Number(s.enrich_per_batch) || 6;
       contacts = enrichLeads_(per, started + (trigger === 'manual' ? 120000 : 270000));
     }
@@ -1021,9 +1049,50 @@ function runBatch_(trigger, maxQueries) {
       ' new articles, ' + totals.fresh + ' new leads, ' + totals.dupes + ' known, ' + totals.errors + ' errors' +
       (contacts.checked ? '; contacts: ' + contacts.found + ' of ' + contacts.checked + ' websites, ' + contacts.emails + ' emails, ' + contacts.people + ' names' : '');
     setSetting_('last_run', msg);
-    return { ok: true, message: msg, done: trigger !== 'test' && cursor + batch.length >= queries.length };
+    return { ok: true, message: msg, fresh: totals.fresh, ids: totals.ids, searches: totals.searches,
+      done: !opts.extra && trigger !== 'test' && cursor + batch.length >= queries.length };
   } finally {
     lock.releaseLock();
+  }
+}
+
+/**
+ * One press of "Run a batch now": search (today's list first, then the extra pool)
+ * until at least 5 new leads or about 2.5 minutes, then look up the new leads'
+ * websites, emails and phones in the time left. Stays inside Apps Script's 6-minute limit.
+ */
+function manualRun_() {
+  migrateSettings_();
+  const started = Date.now();
+  let fresh = 0, searches = 0, ids = [];
+  const first = runBatch_('manual', 15, { noContacts: true });
+  if (first.ok === false) return first;
+  fresh += first.fresh || 0; searches += first.searches || 0; ids = ids.concat(first.ids || []);
+  for (let round = 0; fresh < 5 && round < 8 && Date.now() - started < 120000; round++) {
+    const out = runBatch_('manual', 12, { extra: true, noContacts: true });
+    if (out.ok === false) break;
+    fresh += out.fresh || 0; searches += out.searches || 0; ids = ids.concat(out.ids || []);
+  }
+  // Their contacts: a quick look now for the newest, the rest in the background.
+  const c = withLock_(() => enrichLeads_(ids.length, Math.min(started + 200000, Date.now() + 60000), ids));
+  const contacts = c && c.ok !== false ? c : { checked: 0, found: 0, emails: 0, people: 0 };
+  startContactSweep_();
+  const msg = fmtDateTime_(new Date()) + ': ' + searches + ' searches, ' + fresh + ' new leads' +
+    '; contacts so far: ' + contacts.emails + ' emails from ' + contacts.found + ' websites, the rest are being looked up';
+  setSetting_('last_run', msg);
+  return { ok: true, message: msg };
+}
+
+/** Settings added or renamed since a Sheet was set up; cheap enough to run before every batch. */
+function migrateSettings_() {
+  const have = settings_();
+  const st = sheet_('Settings', SETTINGS_HEADERS);
+  DEFAULT_SETTINGS.filter((r) => have[r[0]] === undefined).forEach((r) => {
+    st.appendRow(r);
+    st.getRange(st.getLastRow(), 2).setNumberFormat('@').setValue(r[1]);
+  });
+  if (String(have.cities || '').replace(/\s/g, '') === OLD_DEFAULT_CITIES) {
+    setSetting_('cities', DEFAULT_SETTINGS.filter((r) => r[0] === 'cities')[0][1]);
   }
 }
 
@@ -1076,7 +1145,7 @@ function fetchPage_(url) {
 
 /** The company's own site: a guessed domain whose homepage names the company and India. */
 function findSite_(name, deadline) {
-  for (const d of domainGuesses(name).slice(0, 7)) {
+  for (const d of domainGuesses(name).slice(0, 12)) {
     if (Date.now() > deadline) return null;
     const page = fetchPage_('https://' + d);
     if (!page) continue;
@@ -1091,7 +1160,8 @@ function findSite_(name, deadline) {
 }
 
 /** Website, published email and phone for the best leads that have none yet. */
-function enrichLeads_(limit, deadline) {
+/** Leads whose website hasn't been looked for in the last 14 days. */
+function contactCandidates_() {
   const today = today_();
   const cands = [];
   LEAD_TABS.forEach((tab) => rows_(tab).forEach((r) => {
@@ -1100,7 +1170,39 @@ function enrichLeads_(limit, deadline) {
     if (m && (new Date(today) - new Date(m[1])) / 864e5 < 14) return;
     cands.push({ tab: tab, r: r });
   }));
-  cands.sort((a, b) => (Number(b.r['Lead Score']) || 0) - (Number(a.r['Lead Score']) || 0));
+  return cands;
+}
+
+/**
+ * Look up contacts for every lead that needs it, in the background: each run works
+ * for up to 5 minutes, then schedules the next one a minute later until none are left.
+ * The dashboard's Find contacts button only starts it, so it never waits.
+ */
+function startContactSweep_() {
+  const left = contactCandidates_().length;
+  if (!left) return { ok: true, message: 'Every company has already been checked. New leads are checked as they come in.' };
+  ScriptApp.getProjectTriggers().filter((t) => t.getHandlerFunction() === 'contactSweep').forEach((t) => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('contactSweep').timeBased().after(20 * 1000).create();
+  setSetting_('contact_sweep', 'Looking up ' + left + ' companies (started ' + fmtDateTime_(new Date()) + ')');
+  return { ok: true, message: 'Looking up contacts for ' + left + ' companies in the background, about ' + Math.max(1, Math.ceil(left / 15) * 6) + ' minutes. Press Refresh to see them come in.' };
+}
+function contactSweep() {
+  ScriptApp.getProjectTriggers().filter((t) => t.getHandlerFunction() === 'contactSweep').forEach((t) => ScriptApp.deleteTrigger(t));
+  const out = withLock_(() => enrichLeads_(60, Date.now() + 300000));
+  const left = contactCandidates_().length;
+  if (left > 0) {
+    ScriptApp.newTrigger('contactSweep').timeBased().after((out && out.ok === false ? 120 : 60) * 1000).create();
+    setSetting_('contact_sweep', 'Looking up contacts: ' + left + ' companies left (' + fmtDateTime_(new Date()) + ')');
+  } else {
+    setSetting_('contact_sweep', 'All companies checked (' + fmtDateTime_(new Date()) + ')');
+  }
+}
+
+function enrichLeads_(limit, deadline, firstIds) {
+  const today = today_();
+  const cands = contactCandidates_();
+  const first = (id) => ((firstIds || []).indexOf(id) >= 0 ? 1 : 0);
+  cands.sort((a, b) => first(b.r['Lead ID']) - first(a.r['Lead ID']) || (Number(b.r['Lead Score']) || 0) - (Number(a.r['Lead Score']) || 0));
   const out = { checked: 0, found: 0, emails: 0, people: 0 };
   for (const c of cands.slice(0, limit)) {
     if (Date.now() > deadline) break;
@@ -1335,6 +1437,7 @@ function handle_(body) {
         approvalRequired: String(s.approval_required).toUpperCase() === 'TRUE',
         paused: String(s.discovery_paused).toUpperCase() === 'TRUE',
         lastRun: s.last_run || '',
+        contactSweep: s.contact_sweep || '',
         cursor: s.cursor_date === today_() ? Number(s.cursor_index) || 0 : 0,
         totalSearches: buildQueries(String(s.cities || '').split(',').map((c) => c.trim()).filter(Boolean), 1).length,
       },
@@ -1352,7 +1455,7 @@ function handle_(body) {
     const s = settings_();
     if (String(s.discovery_paused).toUpperCase() === 'TRUE') return { ok: false, error: 'Discovery is paused.' };
     if (!approvedToday_(s)) return { ok: false, error: 'Approve today\'s discovery first.' };
-    return runBatch_('manual');
+    return manualRun_();
   }
   if (action === 'updateLead') return applyLeadUpdate_(body.leadId, body.fields, DASHBOARD_FIELDS);
   if (action === 'sendEmail') return withLock_(() => sendEmail_(body));
@@ -1362,12 +1465,7 @@ function handle_(body) {
   }
   if (action === 'pauseSending') { setSetting_('sending_paused', 'TRUE'); return { ok: true, message: 'Sending paused.' }; }
   if (action === 'resumeSending') { setSetting_('sending_paused', 'FALSE'); return { ok: true, message: 'Sending resumed.' }; }
-  if (action === 'findContacts') {
-    const s = settings_();
-    const out = withLock_(() => enrichLeads_(15, Date.now() + 280000));
-    if (out.ok === false) return out;
-    return { ok: true, message: 'Checked ' + out.checked + ' companies: ' + out.found + ' websites, ' + out.emails + ' emails, ' + out.people + ' names.' };
-  }
+  if (action === 'findContacts') return startContactSweep_();
   if (action === 'updateSetting') {
     if (EDITABLE_SETTINGS.indexOf(body.key) < 0) return { ok: false, error: 'That setting is not editable here.' };
     setSetting_(body.key, body.value);

@@ -104,7 +104,16 @@
     if (!state.data) return [];
     return LEAD_TABS.flatMap((t) => (state.data.leads[t] || []).map((r) => Object.assign({ _tab: t }, r)));
   }
-  function leadsFor(view) { return view === 'all' ? allLeads() : allLeads().filter((r) => r._tab === view); }
+  /** Has an email, not emailed yet, not rejected or blocked. */
+  function readyToEmail(r) {
+    return !!r['Business Email'] && !r['Sent At'] && r.Qualification !== 'Rejected' &&
+      !/^(Sent|Replied|Interested|Not Interested|Bounced|Do Not Email)$/.test(r['Outreach Status']);
+  }
+  function leadsFor(view) {
+    if (view === 'all') return allLeads();
+    if (view === 'ready') return allLeads().filter(readyToEmail);
+    return allLeads().filter((r) => r._tab === view);
+  }
 
   // ── Rendering ──
   function render() {
@@ -116,6 +125,7 @@
       let count = '';
       if (LEAD_TABS.includes(v)) count = (d.leads[v] || []).length;
       if (v === 'all') count = allLeads().length;
+      if (v === 'ready') count = allLeads().filter(readyToEmail).length;
       if (v === 'interested') count = (d.interested || []).length;
       if (v === 'emails') count = (d.emailLog || []).length;
       a.innerHTML = esc(a.dataset.label) + (count !== '' ? ' <span class="count">' + count + '</span>' : '');
@@ -126,14 +136,14 @@
     $('#btn-run').disabled = !st.approvedToday || st.paused;
     $('#btn-pause').textContent = st.paused ? 'Resume discovery' : 'Pause discovery';
     const progress = st.totalSearches ? Math.min(st.cursor, st.totalSearches) + ' of ' + st.totalSearches + ' searches done today' : '';
-    $('#status-line').textContent = [st.paused ? 'Discovery paused' : (st.approvedToday ? 'Approved for ' + st.today : 'Waiting for today\'s approval'), progress, st.lastRun ? 'Last batch ' + st.lastRun : ''].filter(Boolean).join(' · ');
+    $('#status-line').textContent = [st.paused ? 'Discovery paused' : (st.approvedToday ? 'Approved for ' + st.today : 'Waiting for today\'s approval'), progress, st.lastRun ? 'Last batch ' + st.lastRun : '', st.contactSweep || ''].filter(Boolean).join(' · ');
     const banner = $('#banner');
     banner.hidden = true;
     if (DEMO) { banner.hidden = false; banner.className = 'banner'; banner.textContent = 'Demo data from a real test sweep of Google News. Nothing you press here changes a sheet.'; }
     else if (!st.approvedToday && st.approvalRequired && !st.paused) { banner.hidden = false; banner.className = 'banner warn'; banner.textContent = 'Discovery runs only after you approve today. A prospect email goes only when you press Send on that lead.'; }
     $('#nav-foot').textContent = DEMO ? 'Demo mode' : 'Synced ' + (d.now || '');
 
-    const titles = { overview: 'Overview', all: 'All prospects', interested: 'Interested leads', emails: 'Emails', history: 'Discovery history', settings: 'Settings' };
+    const titles = { overview: 'Overview', all: 'All prospects', ready: 'Ready to email', interested: 'Interested leads', emails: 'Emails', history: 'Discovery history', settings: 'Settings' };
     $('#view-title').textContent = titles[state.view] || state.view;
     const v = $('#view');
     if (state.view === 'overview') v.innerHTML = overview();
@@ -526,10 +536,10 @@
   function start() {
     document.querySelectorAll('#nav a').forEach((a) => { a.dataset.label = a.textContent; a.onclick = () => { state.view = a.dataset.view; state.filters = {}; render(); }; });
     $('#btn-approve').onclick = () => act('approve');
-    $('#btn-run').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Searching…'; act('runBatch').finally(() => { e.target.textContent = 'Run a batch now'; }); };
+    $('#btn-run').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Searching… (up to 3 min)'; act('runBatch').finally(() => { e.target.textContent = 'Run a batch now'; }); };
     $('#btn-pause').onclick = () => act(state.data && state.data.state.paused ? 'resume' : 'pause');
     $('#btn-refresh').onclick = () => refresh();
-    $('#btn-contacts').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Finding… (up to 5 min)'; act('findContacts').finally(() => { e.target.disabled = false; e.target.textContent = 'Find contacts'; }); };
+    $('#btn-contacts').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Starting…'; act('findContacts').finally(() => { e.target.disabled = false; e.target.textContent = 'Find contacts'; }); };
     $('#drawer-close').onclick = () => { $('#drawer').hidden = true; };
     $('#drawer').onclick = (e) => { if (e.target.id === 'drawer') $('#drawer').hidden = true; };
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#drawer').hidden = true; });
