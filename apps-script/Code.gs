@@ -816,7 +816,7 @@ function hourlyDiscovery() {
   if (!approvedToday_(s) || !withinRunHours_(s)) return;
   const out = runBatch_('schedule');
   // Searches done for the day: keep finding contacts for leads that still lack them.
-  if (out && out.done) withLock_(() => enrichLeads_(Number(s.enrich_per_batch) || 6, Date.now() + 240000));
+  if (out && out.done) withLock_(() => enrichLeads_(Math.max(Number(s.enrich_per_batch) || 0, 15), Date.now() + 270000));
 }
 
 function withLock_(fn) {
@@ -1319,7 +1319,7 @@ function handle_(body) {
   if (action === 'resumeSending') { setSetting_('sending_paused', 'FALSE'); return { ok: true, message: 'Sending resumed.' }; }
   if (action === 'findContacts') {
     const s = settings_();
-    const out = withLock_(() => enrichLeads_(Math.min(Number(s.enrich_per_batch) || 6, 5), Date.now() + 150000));
+    const out = withLock_(() => enrichLeads_(15, Date.now() + 280000));
     if (out.ok === false) return out;
     return { ok: true, message: 'Checked ' + out.checked + ' companies: ' + out.found + ' websites, ' + out.emails + ' emails, ' + out.people + ' names.' };
   }

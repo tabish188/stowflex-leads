@@ -509,7 +509,7 @@
     $('#btn-run').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Searching…'; act('runBatch').finally(() => { e.target.textContent = 'Run a batch now'; }); };
     $('#btn-pause').onclick = () => act(state.data && state.data.state.paused ? 'resume' : 'pause');
     $('#btn-refresh').onclick = () => refresh();
-    $('#btn-contacts').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Finding…'; act('findContacts').finally(() => { e.target.disabled = false; e.target.textContent = 'Find contacts'; }); };
+    $('#btn-contacts').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Finding… (up to 5 min)'; act('findContacts').finally(() => { e.target.disabled = false; e.target.textContent = 'Find contacts'; }); };
     $('#drawer-close').onclick = () => { $('#drawer').hidden = true; };
     $('#drawer').onclick = (e) => { if (e.target.id === 'drawer') $('#drawer').hidden = true; };
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#drawer').hidden = true; });
