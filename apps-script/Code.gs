@@ -5,10 +5,10 @@
  *   - keeps the Sheet as the lead database (tabs created by setup()),
  *   - discovers companies from Google News RSS (free, no key) with evidence,
  *   - runs only after you approve the day's discovery (Asia/Kolkata),
+ *   - finds each company's website, and the email and phone it publishes there,
+ *   - sends a prospect email only when you press Send on that lead in the dashboard,
+ *     from your own Gmail, inside a daily limit, and records replies,
  *   - serves a token-protected JSON API for the dashboard and the Sellbird bridge.
- *
- * Nothing here sends email to prospects. The only email it sends is the
- * morning approval reminder, to you.
  *
  * Pure helpers (parsing, classification, scoring) touch no Google service, so
  * tests/discovery.test.js can run them in Node against live RSS.
@@ -32,6 +32,11 @@ const LEAD_HEADERS = [
   'Business Email', 'Email Status', 'Lead Score', 'Qualification',
   'Outreach Status', 'First Discovered', 'Last Signal Date', 'Last Updated',
   'Notes', 'Sellbird ID',
+  // Added later: always appended at the end so older sheets keep their columns.
+  'Phone', 'Email Subject', 'Email Body', 'Sent At', 'Thread ID', 'Replied At', 'Reply Snippet',
+];
+const EMAIL_LOG_HEADERS = [
+  'Time', 'Lead ID', 'Company', 'To', 'Subject', 'Status', 'Thread ID', 'Replied At', 'Reply Snippet',
 ];
 const INTERESTED_HEADERS = [
   'Lead ID', 'Company', 'Segment', 'City', 'Contact', 'Email',
@@ -54,7 +59,14 @@ const DEFAULT_SETTINGS = [
   ['approval_required', 'TRUE', 'TRUE: discovery runs only on days you approve.'],
   ['approved_date', '', 'The day discovery was last approved (yyyy-MM-dd).'],
   ['approved_at', '', 'When it was approved.'],
-  ['cities', 'Bangalore,Chennai,Hyderabad,Coimbatore,Mumbai,Pune,Delhi NCR', 'Target cities, comma separated.'],
+  ['cities', 'Bangalore,Chennai,Hyderabad,Coimbatore,Mumbai,Pune,Delhi NCR,Kolkata', 'Target cities, comma separated.'],
+  ['target_size', 'small', 'small: skip companies the news shows are large (big groups, multinationals, ₹100 crore+ deals). all: keep everyone.'],
+  ['enrich_per_batch', '6', 'Companies per batch whose website, email and phone are looked up.'],
+  ['sender_name', '', 'Your name, shown as the sender of prospect emails.'],
+  ['email_signature', 'StowFlex by StowNest', 'Added under every prospect email.'],
+  ['pitch_line', 'StowFlex (by StowNest) offers flexible warehousing, co-warehousing, inventory management and e-commerce fulfilment, without long leases.', 'One line about StowFlex used in draft emails.'],
+  ['daily_send_limit', '20', 'Most prospect emails that can be sent in one day.'],
+  ['sending_paused', 'FALSE', 'TRUE blocks every prospect email.'],
   ['queries_per_batch', '15', 'News searches per hourly batch.'],
   ['lookback_days', '45', 'Ignore news older than this.'],
   ['run_hours', '9-19', 'Hours (IST) when approved discovery may run.'],
@@ -69,7 +81,9 @@ const DEFAULT_SETTINGS = [
 const EDITABLE_SETTINGS = [
   'cities', 'queries_per_batch', 'lookback_days', 'run_hours',
   'resurface_after_days', 'min_score_qualified', 'notify_email', 'dashboard_url',
+  'target_size', 'enrich_per_batch', 'sender_name', 'email_signature', 'pitch_line', 'daily_send_limit',
 ];
+const OLD_DEFAULT_CITIES = 'Bangalore,Chennai,Hyderabad,Coimbatore,Mumbai,Pune,Delhi NCR';
 
 const CITY_ALIASES = {
   'Bangalore': ['bengaluru', 'bangalore'],
@@ -79,6 +93,7 @@ const CITY_ALIASES = {
   'Mumbai': ['mumbai', 'navi mumbai', 'thane', 'bhiwandi'],
   'Pune': ['pune', 'chakan', 'talegaon', 'pimpri', 'ranjangaon'],
   'Delhi NCR': ['delhi', 'new delhi', 'gurugram', 'gurgaon', 'noida', 'greater noida', 'faridabad', 'ghaziabad', 'manesar'],
+  'Kolkata': ['kolkata', 'calcutta', 'howrah'],
 };
 const CITY_QUERY = {
   'Bangalore': '(Bengaluru OR Bangalore)',
@@ -88,15 +103,17 @@ const CITY_QUERY = {
   'Mumbai': '(Mumbai OR Bhiwandi OR Thane)',
   'Pune': 'Pune',
   'Delhi NCR': '(Delhi OR Gurugram OR Noida)',
+  'Kolkata': '(Kolkata OR Howrah)',
 };
 
 // Searches per segment; each runs once per city. Google News reads OR and quotes.
+// Aimed at MSMEs and small brands: seed rounds, SME IPOs, first units, small distributors.
 const SEGMENT_QUERIES = [
-  ['Manufacturer', '("new plant" OR "new factory" OR "manufacturing facility" OR "manufacturing unit") (FMCG OR food OR beverage OR electronics OR furniture OR apparel OR pharma OR consumer)'],
-  ['Manufacturer', '(manufacturer OR maker) ("new warehouse" OR "capacity expansion" OR "expands capacity" OR "distribution centre")'],
-  ['Distributor', '(distributor OR distribution OR wholesale) ("new warehouse" OR "distribution centre" OR "distribution network" OR expands)'],
-  ['E-commerce & D2C', '(D2C OR "direct-to-consumer" OR "e-commerce brand" OR "online brand") (raises OR funding OR expands OR warehouse OR fulfilment)'],
-  ['', '(hiring OR "to hire" OR recruit) (warehouse OR logistics OR "supply chain")'],
+  ['E-commerce & D2C', '(D2C OR "homegrown brand" OR "consumer brand" OR startup) ("seed round" OR "pre-seed" OR "pre-Series A" OR "angel round" OR "Shark Tank")'],
+  ['E-commerce & D2C', '(D2C OR "e-commerce brand" OR "online brand") (warehouse OR fulfilment OR "new store" OR "offline expansion" OR expands)'],
+  ['Manufacturer', '(MSME OR SME OR startup OR "small manufacturer") ("new unit" OR "new factory" OR "manufacturing unit" OR "expands capacity" OR "new plant")'],
+  ['Manufacturer', '"SME IPO" (expansion OR "manufacturing unit" OR warehouse OR "new plant" OR capacity)'],
+  ['Distributor', '(distributor OR wholesaler OR "super stockist" OR "FMCG distribution") (expands OR "new warehouse" OR godown OR "distribution centre")'],
 ];
 
 // Ordered: the first matching rule names the signal.
@@ -129,10 +146,10 @@ const INDUSTRY_RULES = [
 const NOISE_RE = /\b(minister|ministry|govt|government|chief minister|collector|municipal|police|court|railways?|panchayat|mla|psu|state-run|cooperative|co-operative|civil supplies|ipo|shares?|stocks?|sensex|nifty|q[1-4] (results|profit)|quarterly|net profit|market size|market report|outlook|how to|why|what is|top \d+|best \d+|explained|opinion|editorial|obituary|usfda|eir|warning letter|recall|fda approval|gst|tax|(h1|h2|q[1-4]) fy\d*)\b/i;
 
 // Businesses that don't move physical goods through warehouses, or need licensed storage.
-const NON_PRODUCT_RE = /\b(power|electricity|discom|transmission|hvdc|grid|solar|wind|bess|battery storage|energy|oil|gas|refinery|cement|steel|mining|defen[cs]e|ammunition|weapons|firearms|aerospace|aero-?engine|mro|airline|airport|hotels?|hospitality|resort|hospitals?|clinic|healthcare services|gym|fitness|real estate|realty|housing|homes|workspace|co-?working|office space|it services|software|saas|technology hub|tech hub|delivery cent(er|re)|capability cent(er|re)|gcc|bank|banking|insurance|mutual fund|mfd|fintech|lending|travel|tourism|school|university|education|edtech|telecom|data cent(er|re)|chatgpt|ai-powered|tequila|whisk(e)?y|spirits|liquor|wine|beer|brewery|distillery|restaurants?|cafe|qsr|cinema|films?|media|metro|smart city|loan|summit|conclave|expo)\b/i;
+const NON_PRODUCT_RE = /\b(power|electricity|discom|transmission|hvdc|grid|solar|wind|bess|battery storage|energy|oil|gas|refinery|cement|steel|mining|defen[cs]e|ammunition|weapons|firearms|aerospace|aero-?engine|mro|airline|airport|hotels?|hospitality|resort|hospitals?|clinic|healthcare services|gym|fitness|real estate|realty|housing|homes|workspace|co-?working|office space|it services|software|saas|technology hub|tech hub|delivery cent(er|re)|capability cent(er|re)|gcc|bank|banking|insurance|mutual fund|mfd|fintech|lending|travel|tourism|school|university|education|edtech|telecom|data cent(er|re)|chatgpt|ai-powered|industrial ai|ai startup|artificial intelligence|food delivery|ride-?hailing|quick delivery app|tequila|whisk(e)?y|spirits|liquor|wine|beer|brewery|distillery|restaurants?|cafe|qsr|cinema|films?|media|metro|smart city|loan|summit|conclave|expo)\b/i;
 
 // Places outside the 7 target cities: a headline naming one (and no target city) is elsewhere.
-const OTHER_PLACES_RE = /\b(goa|gujarat|ahmedabad|vadodara|surat|rajasthan|jaipur|kolkata|west bengal|odisha|bhubaneswar|assam|guwahati|bihar|patna|lucknow|kanpur|uttar pradesh|punjab|ludhiana|chandigarh|himachal|uttarakhand|madhya pradesh|indore|bhopal|nagpur|nashik|aurangabad|kerala|kochi|kozhikode|trivandrum|thiruvananthapuram|visakhapatnam|vizag|andhra pradesh|nellore|sri city|tirupati|vijayawada|mysuru|mysore|mangaluru|mangalore|hubli|belagavi|madurai|trichy|tiruchirappalli|salem|kheda|nandesari|nuh|sanand|dholera|jharkhand|chhattisgarh|raipur|u\.k\.|britain|london|u\.s\.|us-based|usa|america|china|japan|germany|italy|france|spain|turkey|turkish|korea|korean|taiwan|swiss|switzerland|netherlands|dutch|sweden|denmark|israel|canada|europe|dubai|uae|saudi|singapore|bangladesh|dhaka|sri lanka|nepal|vietnam|thailand|africa|australia)\b/i;
+const OTHER_PLACES_RE = /\b(goa|gujarat|ahmedabad|vadodara|surat|rajasthan|jaipur|west bengal|odisha|bhubaneswar|assam|guwahati|bihar|patna|lucknow|kanpur|uttar pradesh|punjab|ludhiana|chandigarh|himachal|uttarakhand|madhya pradesh|indore|bhopal|nagpur|nashik|aurangabad|kerala|kochi|kozhikode|trivandrum|thiruvananthapuram|visakhapatnam|vizag|andhra pradesh|nellore|sri city|tirupati|vijayawada|mysuru|mysore|mangaluru|mangalore|hubli|belagavi|madurai|trichy|tiruchirappalli|salem|kheda|nandesari|nuh|sanand|dholera|jharkhand|chhattisgarh|raipur|u\.k\.|britain|london|u\.s\.|us-based|usa|america|china|japan|germany|italy|france|spain|turkey|turkish|korea|korean|taiwan|swiss|switzerland|netherlands|dutch|sweden|denmark|israel|canada|europe|dubai|uae|saudi|singapore|bangladesh|dhaka|sri lanka|nepal|vietnam|thailand|africa|australia|czech|poland|hungary|mexico|brazil|indonesia|malaysia|philippines|kenya|nigeria|egypt|oman|qatar|kuwait|bahrain)\b/i;
 
 // Company-name words that mean "makes things".
 const MAKER_NAME_RE = /\b(foods?|pharma\w*|industries|textiles?|mills|labs?|laboratories|electronics|manufactur\w*|fabrics?|garments?|exports?|polymers?|plast\w*|chemicals?|agro|dairy|beverages?|snacks|spices|apparels?|knit\w*|furniture|cosmetics|healthcare products)\b/i;
@@ -140,8 +157,42 @@ const MAKER_NAME_RE = /\b(foods?|pharma\w*|industries|textiles?|mills|labs?|labo
 // Warehousing and logistics providers are StowFlex's competitors, not buyers.
 const COMPETITOR_RE = /\b(indospace|welspun one|esr|blackstone|horizon industrial|allcargo|delhivery|ecom express|shadowfax|xpressbees|blue dart|bluedart|mahindra logistics|tvs supply chain|tci|transport corporation|gati|safexpress|stellar value chain|prozo|holisol|warehousing (firm|company|developer|platform)|logistics (firm|company|provider|startup|platform|park)|industrial park|3pl)\b/i;
 
-// Large groups usually run their own logistics: kept, but scored down.
-const LARGE_RE = /^(hyundai|tata|reliance|adani|mahindra|samsung|lg|pepsico|coca-cola|hul|hindustan unilever|itc|nestle|amazon|flipkart|walmart|apple|foxconn|maruti|toyota|honda|bajaj|godrej|dabur|britannia|parle|amul|larsen|l&t|jsw|vedanta|swiggy|zomato|zepto|blinkit|bigbasket|dmart|avenue supermarts|marico|emami|asian paints|sun pharma|cipla|dr reddy|lupin|siemens|bosch|schneider|abb|havells|voltas|whirlpool|haier|xiaomi|vivo|oppo|dixon|ikea|unilever|procter|p&g|colgate|henkel|danone|mondelez|kellogg|hershey|ford|kia|tvs|hero|ashok leyland|bharat|indian oil|ongc|nhai|udaan)\b/i;
+// Large groups and well-known brands run their own logistics.
+const LARGE_RE = /^(rapido|zerodha|ola|uber|paytm|phonepe|michelin|omron|corning|parag milk|patanjali|haldiram|bikanervala|bikaji|wipro|jubilant|piramal|biocon|aurobindo|glenmark|torrent|zydus|alkem|mankind|titan|tanishq|raymond|arvind|page industries|trent|zara|decathlon|bridgestone|apollo tyres|mrf|ceat|panasonic|sony|philips|nokia|lenovo|dell|motorola|realme|oneplus|boat|lenskart|nykaa|mamaearth|honasa|sugar cosmetics|firstcry|meesho|myntra|ajio|jiomart|hyundai|tata|reliance|adani|mahindra|samsung|lg|pepsico|coca-cola|hul|hindustan unilever|itc|nestle|amazon|flipkart|walmart|apple|foxconn|maruti|toyota|honda|bajaj|godrej|dabur|britannia|parle|amul|larsen|l&t|jsw|vedanta|swiggy|zomato|zepto|blinkit|bigbasket|dmart|avenue supermarts|marico|emami|asian paints|sun pharma|cipla|dr reddy|lupin|siemens|bosch|schneider|abb|havells|voltas|whirlpool|haier|xiaomi|vivo|oppo|dixon|ikea|unilever|procter|p&g|colgate|henkel|danone|mondelez|kellogg|hershey|ford|kia|tvs|hero|ashok leyland|bharat|indian oil|ongc|nhai|udaan)\b/i;
+
+// What the news itself says about size. Used to skip large companies (setting target_size).
+const SMALL_RE = /\b(seed|pre-seed|pre-series a|angel (round|investors?|funding)|bootstrapped|start-?up|msme|homegrown|shark tank|sme ipo|first (store|unit|factory|warehouse|outlet))\b/i;
+const FOREIGN_RE = /\b(japan|japanese|us-based|u\.s\.|american|german|germany|french|france|korean|korea|chinese|china|taiwan|taiwanese|swiss|swedish|dutch|british|uk-based|italian|global|multinational|mnc|new zealand|australian|singapore|european)\b|\bfirst (india|indian)\b|\benters india\b|\bindia (arm|unit|subsidiary)\b/i;
+const LISTED_RE = /\b(shares?|stock|nse|bse|listed|market cap|q[1-4] results)\b/i;
+
+/** Largest money figure in a headline, in ₹ crore (null if none). $1 million ≈ ₹8.5 crore. */
+function rupeeCrore(text) {
+  const re = /(₹|rs\.?|inr|\$|usd)\s*([\d,]+(?:\.\d+)?)\s*-?\s*(crore|cr|lakh|lakhs|mn|million|bn|billion)\b/gi;
+  let m; let best = null;
+  while ((m = re.exec(String(text || ''))) !== null) {
+    const n = Number(m[2].replace(/,/g, ''));
+    const unit = m[3].toLowerCase();
+    const usd = /\$|usd/i.test(m[1]);
+    let cr = unit === 'crore' || unit === 'cr' ? n : /^lakh/.test(unit) ? n / 100 : /^(mn|million)$/.test(unit) ? n * (usd ? 8.5 : 0.1) : n * (usd ? 8500 : 100);
+    if (best === null || cr > best) best = cr;
+  }
+  return best;
+}
+
+/** ['Small'|'Large'|'', why] from the headline and name only: never a guess beyond the news. */
+function sizeHint(headline, company) {
+  const h = String(headline || '');
+  const amt = rupeeCrore(h);
+  if (LARGE_RE.test(company || '')) return ['Large', 'well-known large company'];
+  if (/\bsme ipo\b/i.test(h)) return ['Small', 'SME IPO in the news'];
+  if (amt !== null && amt >= 100) return ['Large', '₹' + Math.round(amt) + ' crore in the news'];
+  if (FOREIGN_RE.test(h)) return ['Large', 'foreign or multinational company'];
+  if (LISTED_RE.test(h)) return ['Large', 'listed company'];
+  const small = SMALL_RE.exec(h);
+  if (small) return ['Small', small[0].toLowerCase() + ' in the news'];
+  if (amt !== null && amt < 50) return ['Small', '₹' + (Math.round(amt * 10) / 10) + ' crore round in the news'];
+  return ['', ''];
+}
 
 const SUBJECT_VERBS = /\s(opens|opened|inaugurates|inaugurated|sets up|set up|to set up|launches|launched|expands|expanded|to expand|raises|raised|bags|secures|secured|plans|planning|announces|announced|unveils|commissions|commissioned|starts|begins|invests|to invest|invested|acquires|acquired|enters|forays|adds|boosts|strengthens|eyes|ramps|commences|builds|to build|signs|leases|leased|takes|hires|to hire|is hiring|lines up|doubles|triples|scales|mulls|readies|breaks ground|bets|partners|gets|receives|onboards|moves|shifts|completes|marks|crosses|targets|aims|grants|approves|approved|projects|evolving|evolves|records|reports|posts|says|said|sign|begin|launch|unveiled|bags|wins|lands|appoints|names|ties up|collaborates|joins|introduces|debuts|will|to)\b/i;
 
@@ -221,6 +272,9 @@ function extractCompany(headline) {
   if (!subject && poss) subject = poss[1];
   if (!subject) return '';
   subject = subject.replace(/,.*$/, '').replace(/\s*:\s*$/, '').trim();
+  subject = subject.replace(/\s+(SME\s+)?IPO\b.*$/i, '').trim();
+  // "Ultraviolette's new plant will..." -> "Ultraviolette"
+  subject = subject.replace(/'s\s+[a-z].*$/, '').trim();
   subject = stripDescriptors(subject);
   // "Japan's Omron Healthcare" -> "Omron Healthcare"
   const lead = /^([A-Z][\w.]*)'s\s+(?=[A-Z0-9])/.exec(subject);
@@ -233,6 +287,8 @@ function extractCompany(headline) {
   if (NAME_STOP.test(subject)) return '';
   if (words.every((w) => NAME_STOP.test(w))) return '';
   if (/^(rs|inr|₹|\d+(\.\d+)?)\b/i.test(subject)) return '';
+  // "Life science distributor": a description, not a name.
+  if (/\b(distributor|manufacturer|maker|brand|company|firm|startup|start-up|player|retailer|exporter|supplier)s?$/i.test(subject) && /^[A-Z][a-z]+(\s+[a-z]+)+$/.test(subject)) return '';
   return subject;
 }
 
@@ -317,7 +373,8 @@ function scoreLead(lead, now) {
   if (lead.company) s += 10;
   if (lead.website) s += 5;
   if (lead.emailStatus === 'verified') s += 5;
-  if (LARGE_RE.test(lead.company || '')) s -= 25;
+  if (lead.size === 'Large') s -= 25;
+  if (lead.size === 'Small') s += 10;
   return Math.max(0, Math.min(100, s));
 }
 
@@ -325,16 +382,17 @@ function scoreLead(lead, now) {
  * Turn one news item into a lead, or explain why not: {lead} or {reject}.
  * query = {segment, city, text}.
  */
-function analyzeItem(item, query, now, lookbackDays) {
+function analyzeItem(item, query, now, lookbackDays, targetSize) {
   const headline = cleanHeadline(item.title, item.source);
   if (!headline) return { reject: 'empty' };
   const date = item.pubDate ? new Date(item.pubDate) : null;
   if (date && !isNaN(date) && ageDays(date, now) > lookbackDays) return { reject: 'old' };
-  if (NOISE_RE.test(headline)) return { reject: 'noise' };
+  if (NOISE_RE.test(headline) && !/\bsme ipo\b/i.test(headline)) return { reject: 'noise' };
   const signal = classifySignal(headline);
   if (!signal) return { reject: 'no signal' };
   const company = extractCompany(headline);
   if (!company) return { reject: 'no company' };
+  if (/\b(ventures|capital|fund|partners|angels|investors?|vc)\b[^.]{0,60}\binvests?\b|,[^,]{0,40}\binvests?\b/i.test(headline)) return { reject: 'investor news' };
   if (COMPETITOR_RE.test(company) || /\b(logistics|warehousing|supply chain)\b/i.test(company)) {
     return { reject: 'competitor' };
   }
@@ -348,6 +406,8 @@ function analyzeItem(item, query, now, lookbackDays) {
   // Weak signals need proof the company deals in goods; strong ones (plant, warehouse) are proof.
   if (!productEvidence && signal.strength < 32) return { reject: 'not goods' };
   segment = segment || query.segment || 'Manufacturer';
+  const size = sizeHint(headline, company);
+  if (size[0] === 'Large' && String(targetSize || 'small').toLowerCase() !== 'all') return { reject: 'large company' };
   const industry = classifyIndustry(headline, segment);
   const ns = needAndService(signal.type, segment);
   const lead = {
@@ -366,6 +426,8 @@ function analyzeItem(item, query, now, lookbackDays) {
     service: ns[1],
     website: '',
     emailStatus: '',
+    size: size[0],
+    sizeNote: size[0] ? size[0] + ' (' + size[1] + ')' : '',
   };
   lead.score = scoreLead(lead, now);
   return { lead: lead };
@@ -405,6 +467,111 @@ function shouldResurface(existing, lead, resurfaceDays) {
   return ageDays(lead.evidenceDate, last) >= resurfaceDays;
 }
 
+// ── Contact finding: pure helpers (the company's own website, free) ─────────
+
+// Sites that write ABOUT companies: never a company's own website.
+const MEDIA_DOMAIN_RE = /(^|\.)(news|times|hindu|thehindu|economictimes|indiatimes|livemint|business-standard|moneycontrol|financialexpress|thehindubusinessline|inc42|yourstory|entrackr|vccircle|indianretailer|zaubacorp|tofler|thecompanycheck|instafinancials|ambitionbox|glassdoor|naukri|indeed|linkedin|crunchbase|tracxn|zoominfo|wikipedia|facebook|instagram|twitter|youtube|amazon|flipkart|indiamart|justdial|tradeindia|exportersindia|medium|bloomberg|reuters|cnbctv18|ndtv|businesstoday|forbesindia|fortuneindia|prnewswire|businesswire|google|godaddy|sedo|dan|afternic|hugedomains)\./i;
+const FREE_MAIL_RE = /@(gmail|yahoo|ymail|rediffmail|outlook|hotmail|live)\.(com|co\.in|in)$/i;
+const INDIA_RE = /\bindia\b|bengaluru|bangalore|chennai|hyderabad|coimbatore|mumbai|pune|delhi|gurugram|gurgaon|noida|kolkata|\+91|₹|gstin/i;
+const PARKED_RE = /domain (is )?for sale|buy this domain|parked free|this domain may be for sale|website coming soon|under construction/i;
+const LEGAL_WORDS = ['pvt', 'private', 'ltd', 'limited', 'llp', 'inc', 'the', 'co', 'company'];
+const GENERIC_WORDS = LEGAL_WORDS.concat(['india', 'group', 'and', 'of', 'industries', 'brand', 'foods', 'pharma', 'labs']);
+
+function siteWords(name) {
+  return String(name || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
+}
+
+/** Likely domains for a name, most likely first, on .com, .in and .co.in. */
+function domainGuesses(name) {
+  const full = siteWords(name).filter((w) => LEGAL_WORDS.indexOf(w) < 0);
+  const core = full.filter((w) => GENERIC_WORDS.indexOf(w) < 0 && w.length > 1);
+  const stems = [];
+  [full, full.filter((w) => w !== 'india'), core, full.slice(0, 2), core.slice(0, 1)].forEach((ws) => {
+    const st = ws.join('');
+    if (st.length >= 4 && stems.indexOf(st) < 0) stems.push(st);
+  });
+  const out = [];
+  stems.forEach((st) => ['.com', '.in', '.co.in'].forEach((t) => out.push(st + t)));
+  if (stems.length) out.push(stems[0] + 'india.com');
+  return out;
+}
+
+/** The company's whole name, in order, appears in the page text ("India" optional). */
+function nameOnPage(name, text) {
+  const words = siteWords(name).filter((w) => ['pvt', 'private', 'ltd', 'limited', 'llp', 'inc', 'the'].indexOf(w) < 0);
+  const tries = [words, words.filter((w) => w !== 'india')];
+  return tries.some((ws) => ws.length && new RegExp('\\b' + ws.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\W_]*') + '\\b').test(text));
+}
+
+function htmlToText(html) {
+  return decodeEntities(String(html || '').slice(0, 400000)
+    .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** Cloudflare hides emails as hex XOR'd with the first byte. */
+function decodeCfEmail(hex) {
+  const key = parseInt(hex.substr(0, 2), 16);
+  let out = '';
+  for (let i = 2; i + 1 < hex.length; i += 2) out += String.fromCharCode(parseInt(hex.substr(i, 2), 16) ^ key);
+  return out;
+}
+
+/** Emails a page publishes: the company's own domain first (sales@, info@ ahead), then free mailboxes. */
+function findEmails(html, domain) {
+  const raw = String(html || '');
+  const found = [];
+  const add = (e) => {
+    e = String(e || '').toLowerCase().replace(/^mailto:/, '').split('?')[0].replace(/^[^a-z0-9]+|[^a-z]+$/g, '');
+    if (e && found.indexOf(e) < 0) found.push(e);
+  };
+  (raw.match(/data-cfemail="[0-9a-f]+"/gi) || []).forEach((m) => add(decodeCfEmail(m.split('"')[1])));
+  (raw.match(/email-protection#[0-9a-f]+/gi) || []).forEach((m) => add(decodeCfEmail(m.split('#')[1])));
+  const text = decodeEntities(raw).replace(/\s*[\[(]\s*at\s*[\])]\s*/gi, '@').replace(/\s*[\[(]\s*dot\s*[\])]\s*/gi, '.');
+  (text.match(/[a-z0-9][a-z0-9._%+-]{0,40}@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,6}/gi) || []).forEach(add);
+  const base = normalizeDomain(domain);
+  const ok = found.filter((e) => /^[^@\s]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(e) &&
+    !/\.(png|jpe?g|gif|svg|webp|css|js)$/.test(e) &&
+    !/@(example|domain|sentry|wixpress|sentry-next|yourdomain|email)\./.test(e) &&
+    !/^(no-?reply|donotreply|privacy|abuse|webmaster|postmaster|dpo|grievance)/.test(e));
+  const own = ok.filter((e) => { const d = e.split('@')[1]; return d === base || d.slice(-(base.length + 1)) === '.' + base; });
+  const free = ok.filter((e) => FREE_MAIL_RE.test(e));
+  const rank = (e) => (/^(sales|business|enquir|inquir)/.test(e) ? 0 : /^(info|contact|hello|connect)/.test(e) ? 1 : /^(support|care|order)/.test(e) ? 2 : 3);
+  return own.sort((a, b) => rank(a) - rank(b)).concat(free);
+}
+
+/** Indian phone numbers a page publishes (tel: links first), as "+91 XXXXXXXXXX". */
+function findPhones(html) {
+  const raw = String(html || '');
+  const out = [];
+  const add = (p) => {
+    let d = String(p).replace(/[^\d]/g, '');
+    if (d.length === 12 && d.indexOf('91') === 0) d = d.slice(2);
+    if (d.length === 11 && d.charAt(0) === '0') d = d.slice(1);
+    if (d.length !== 10 || /^(\d)\1+$/.test(d)) return;
+    const n = '+91 ' + d;
+    if (out.indexOf(n) < 0) out.push(n);
+  };
+  (raw.match(/href=["']tel:[^"']+/gi) || []).forEach((m) => add(m.replace(/^href=["']tel:/i, '')));
+  (htmlToText(raw).match(/(\+91[\s-]?|\b0)?[6-9]\d{4}[\s-]?\d{5}\b/g) || []).forEach(add);
+  return out.slice(0, 2);
+}
+
+/** Links on a page that lead to its contact page, on the same site. */
+function contactLinks(html, domain) {
+  const out = [];
+  const re = /href=["']([^"'#]*(contact|reach-us|get-in-touch|enquiry)[^"'#]*)["']/gi;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null && out.length < 2) {
+    let u = m[1];
+    if (/^\/\//.test(u)) u = 'https:' + u;
+    else if (!/^https?:/i.test(u)) u = 'https://' + domain + (u.charAt(0) === '/' ? '' : '/') + u;
+    if (normalizeDomain(u) === domain && out.indexOf(u) < 0) out.push(u);
+  }
+  if (!out.length) out.push('https://' + domain + '/contact-us', 'https://' + domain + '/contact');
+  return out;
+}
+
 // ── Sheet access ──────────────────────────────────────────────────────────
 
 function ss_() { return SpreadsheetApp.getActive(); }
@@ -417,8 +584,13 @@ function sheet_(name, headers) {
     const first = sh.getRange(1, 1, 1, headers.length).getValues()[0];
     if (first.join('') === '') {
       sh.getRange(1, 1, 1, headers.length).setValues([headers])
-        .setFontWeight('bold').setBackground('#f0efec');
+        .setFontWeight('bold').setBackground('#eef0fb');
       sh.setFrozenRows(1);
+    } else {
+      // Columns added in later versions go on the end of an existing tab.
+      first.forEach((h, i) => {
+        if (h === '' && headers[i]) sh.getRange(1, i + 1).setValue(headers[i]).setFontWeight('bold').setBackground('#eef0fb');
+      });
     }
   }
   return sh;
@@ -512,10 +684,14 @@ function setup() {
   sheet_('Interested Leads', INTERESTED_HEADERS);
   sheet_('Daily Summary', SUMMARY_HEADERS);
   sheet_('Discovery History', HISTORY_HEADERS);
+  sheet_('Email Log', EMAIL_LOG_HEADERS);
   const st = sheet_('Settings', SETTINGS_HEADERS);
-  const have = Object.keys(settings_());
-  DEFAULT_SETTINGS.filter((r) => have.indexOf(r[0]) < 0).forEach((r) => st.appendRow(r));
+  const have = settings_();
+  DEFAULT_SETTINGS.filter((r) => have[r[0]] === undefined).forEach((r) => st.appendRow(r));
   repairSettings_();
+  if (String(have.cities || '').replace(/\s/g, '') === OLD_DEFAULT_CITIES) {
+    setSetting_('cities', DEFAULT_SETTINGS.filter((r) => r[0] === 'cities')[0][1]);
+  }
   const art = sheet_('_Articles', ARTICLE_HEADERS);
   art.hideSheet();
   const blank = ss_().getSheetByName('Sheet1');
@@ -561,18 +737,27 @@ function morningPrompt() {
   if (approvedToday_(s)) return;
   const to = s.notify_email || Session.getEffectiveUser().getEmail();
   if (!to) return;
-  const link = s.dashboard_url ? '\n\nApprove here: ' + s.dashboard_url : '';
+  const link = s.dashboard_url ? '\n\nApprove here: ' + s.dashboard_url : '\n\nOpen your StowFlex dashboard and press Approve today.';
   MailApp.sendEmail(to, 'StowFlex: approve today\'s lead discovery?',
     'Discovery is waiting for your approval for ' + today_() + '.' + link +
-    '\n\nNothing runs until you press Approve today. No email is sent to any prospect from here.');
+    '\n\nNothing runs until you press Approve today. Prospect emails go only when you press Send on a lead.');
 }
 
 /** Hourly: one batch of searches, only on an approved, unpaused day. */
 function hourlyDiscovery() {
+  try { checkReplies_(); } catch (err) { console.log('Reply check failed: ' + err); }
   const s = settings_();
   if (String(s.discovery_paused).toUpperCase() === 'TRUE') return;
   if (!approvedToday_(s) || !withinRunHours_(s)) return;
-  runBatch_('schedule');
+  const out = runBatch_('schedule');
+  // Searches done for the day: keep finding contacts for leads that still lack them.
+  if (out && out.done) withLock_(() => enrichLeads_(Number(s.enrich_per_batch) || 6, Date.now() + 240000));
+}
+
+function withLock_(fn) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return { ok: false, error: 'Busy, try again in a minute.' };
+  try { return fn(); } finally { lock.releaseLock(); }
 }
 
 /** Editor helper: one small batch, ignoring approval, to check it works. */
@@ -606,6 +791,7 @@ function runBatch_(trigger, maxQueries) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return { ok: false, error: 'A batch is already running.' };
   try {
+    const started = Date.now();
     const s = settings_();
     const now = new Date();
     const today = today_();
@@ -667,7 +853,7 @@ function runBatch_(trigger, maxQueries) {
         seen[key] = true;
         newArticles.push({ 'Key': key, 'Seen': today, 'Title': item.title.slice(0, 200) });
         totals.articles++;
-        const out = analyzeItem(item, q, now, lookback);
+        const out = analyzeItem(item, q, now, lookback, s.target_size);
         if (!out.lead) { totals.rejected++; continue; }
         const lead = out.lead;
         const nameKey = normalizeName(lead.company);
@@ -696,7 +882,7 @@ function runBatch_(trigger, maxQueries) {
         const tab = SEGMENT_TAB[lead.segment];
         const row = {
           'Lead ID': newLeadId_(), 'Company': lead.company, 'Website': '', 'Domain': '',
-          'Segment': lead.segment, 'Industry': lead.industry, 'City': lead.city, 'Company Size': '',
+          'Segment': lead.segment, 'Industry': lead.industry, 'City': lead.city, 'Company Size': lead.sizeNote,
           'Buying Signal': lead.headline, 'Signal Type': lead.signalType,
           'Evidence URL': lead.evidenceUrl, 'Evidence Date': lead.evidenceDate ? fmtDate_(lead.evidenceDate) : '',
           'Source': lead.source, 'Warehousing Need': lead.need, 'StowFlex Service': lead.service,
@@ -705,6 +891,8 @@ function runBatch_(trigger, maxQueries) {
           'Outreach Status': 'Not Contacted', 'First Discovered': fmtDateTime_(now),
           'Last Signal Date': lead.evidenceDate ? fmtDate_(lead.evidenceDate) : '',
           'Last Updated': fmtDateTime_(now), 'Notes': '', 'Sellbird ID': '',
+          'Phone': '', 'Email Subject': '', 'Email Body': '', 'Sent At': '', 'Thread ID': '',
+          'Replied At': '', 'Reply Snippet': '',
         };
         newLeads[tab].push(row);
         index.byName[nameKey] = { tab: tab, row: -1, pending: row, signalType: lead.signalType, lastSignal: row['Last Signal Date'], notes: '' };
@@ -722,8 +910,15 @@ function runBatch_(trigger, maxQueries) {
       setSetting_('cursor_index', cursor + batch.length);
     }
     addToSummary_(today, s, totals);
+    // Then find websites, emails and phones, within the time Apps Script allows.
+    let contacts = { checked: 0, found: 0, emails: 0 };
+    if (trigger !== 'test') {
+      const per = trigger === 'manual' ? 3 : Number(s.enrich_per_batch) || 6;
+      contacts = enrichLeads_(per, started + (trigger === 'manual' ? 120000 : 270000));
+    }
     const msg = fmtDateTime_(now) + ': ' + totals.searches + ' searches, ' + totals.articles +
-      ' new articles, ' + totals.fresh + ' new leads, ' + totals.dupes + ' known, ' + totals.errors + ' errors';
+      ' new articles, ' + totals.fresh + ' new leads, ' + totals.dupes + ' known, ' + totals.errors + ' errors' +
+      (contacts.checked ? '; contacts: ' + contacts.found + ' of ' + contacts.checked + ' websites, ' + contacts.emails + ' emails' : '');
     setSetting_('last_run', msg);
     return { ok: true, message: msg, done: trigger !== 'test' && cursor + batch.length >= queries.length };
   } finally {
@@ -751,11 +946,176 @@ function addToSummary_(today, s, t) {
   }
 }
 
+// ── Contact finding: fetching (runs inside batches) ──────────────────────────
+
+const UA = 'Mozilla/5.0 (compatible; StowFlex lead research)';
+
+/** One page, following up to 3 redirects ourselves so we know the final site. */
+function fetchPage_(url) {
+  let u = url;
+  for (let hop = 0; hop < 4; hop++) {
+    let res;
+    try {
+      res = UrlFetchApp.fetch(u, { muteHttpExceptions: true, followRedirects: false, validateHttpsCertificates: false, headers: { 'User-Agent': UA } });
+    } catch (err) { return null; }
+    const code = res.getResponseCode();
+    if (code >= 300 && code < 400) {
+      const h = res.getAllHeaders();
+      let loc = h.Location || h.location;
+      if (Array.isArray(loc)) loc = loc[0];
+      if (!loc) return null;
+      u = /^https?:/i.test(loc) ? loc : u.replace(/^(https?:\/\/[^\/]+).*$/, '$1') + (loc.charAt(0) === '/' ? '' : '/') + loc;
+      continue;
+    }
+    if (code !== 200) return null;
+    try { return { url: u, html: res.getContentText().slice(0, 400000) }; } catch (err) { return null; }
+  }
+  return null;
+}
+
+/** The company's own site: a guessed domain whose homepage names the company and India. */
+function findSite_(name, deadline) {
+  for (const d of domainGuesses(name).slice(0, 7)) {
+    if (Date.now() > deadline) return null;
+    const page = fetchPage_('https://' + d);
+    if (!page) continue;
+    const final = normalizeDomain(page.url);
+    if (!final || MEDIA_DOMAIN_RE.test(final)) continue;
+    const text = htmlToText(page.html);
+    if (PARKED_RE.test(text)) continue;
+    const indian = /\.in$/.test(final) || INDIA_RE.test(text);
+    if (nameOnPage(name, text) && indian) return { domain: final, url: 'https://' + final, html: page.html };
+  }
+  return null;
+}
+
+/** Website, published email and phone for the best leads that have none yet. */
+function enrichLeads_(limit, deadline) {
+  const today = today_();
+  const cands = [];
+  LEAD_TABS.forEach((tab) => rows_(tab).forEach((r) => {
+    if (r.Website || r.Qualification === 'Rejected') return;
+    const m = /\[site-check (\d{4}-\d{2}-\d{2})\]/.exec(String(r.Notes || ''));
+    if (m && (new Date(today) - new Date(m[1])) / 864e5 < 14) return;
+    cands.push({ tab: tab, r: r });
+  }));
+  cands.sort((a, b) => (Number(b.r['Lead Score']) || 0) - (Number(a.r['Lead Score']) || 0));
+  const out = { checked: 0, found: 0, emails: 0 };
+  for (const c of cands.slice(0, limit)) {
+    if (Date.now() > deadline) break;
+    out.checked++;
+    const r = c.r;
+    const site = findSite_(r.Company, deadline);
+    const upd = { 'Last Updated': fmtDateTime_(new Date()) };
+    let note;
+    if (site) {
+      out.found++;
+      let emails = findEmails(site.html, site.domain);
+      let phones = findPhones(site.html);
+      if (!emails.length || !phones.length) {
+        for (const u of contactLinks(site.html, site.domain)) {
+          if (Date.now() > deadline) break;
+          const page = fetchPage_(u);
+          if (!page) continue;
+          findEmails(page.html, site.domain).forEach((e) => { if (emails.indexOf(e) < 0) emails.push(e); });
+          findPhones(page.html).forEach((ph) => { if (phones.indexOf(ph) < 0) phones.push(ph); });
+          if (emails.length) break;
+        }
+      }
+      upd.Website = site.url;
+      upd.Domain = site.domain;
+      if (emails.length && !r['Business Email']) {
+        out.emails++;
+        upd['Business Email'] = emails[0];
+        upd['Email Status'] = FREE_MAIL_RE.test(emails[0]) ? 'on site (free mailbox)' : 'on site';
+      }
+      if (phones.length && !r.Phone) upd.Phone = "'" + phones.slice(0, 2).join(' / ');
+      upd['Lead Score'] = Math.min(100, (Number(r['Lead Score']) || 0) + 5);
+      note = '[site-check ' + today + '] ' + site.domain + ' names the company on its homepage' +
+        (siteWords(r.Company).filter((w) => GENERIC_WORDS.indexOf(w) < 0).length < 2 ? ' (short name: check it is the same company)' : '') +
+        '. ' + (emails.length ? 'Email published on the site' + (emails.length > 1 ? ' (also ' + emails.slice(1, 3).join(', ') + ')' : '') + '.' : 'No email published on the site.');
+    } else {
+      note = '[site-check ' + today + '] No website found by name.';
+    }
+    upd.Notes = (r.Notes ? r.Notes + '\n' : '') + note;
+    updateObject_(c.tab, r._row, upd);
+  }
+  return out;
+}
+
+// ── Prospect email: sent only when you press Send on a lead ────────────────
+
+const DO_NOT_EMAIL = /^(Not Interested|Do Not Email|Bounced)$/;
+
+function sendingState_(s) {
+  const today = today_();
+  const sentToday = rows_('Email Log').filter((r) => String(r.Time).slice(0, 10) === today).length;
+  return { sentToday: sentToday, limit: Number(s.daily_send_limit) || 20, paused: String(s.sending_paused).toUpperCase() === 'TRUE' };
+}
+
+function sendEmail_(b) {
+  const s = settings_();
+  const st = sendingState_(s);
+  if (st.paused) return { ok: false, error: 'Sending is paused.' };
+  const to = String(b.to || '').trim().toLowerCase();
+  if (!/^[^@\s,;]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(to)) return { ok: false, error: 'That email address does not look right.' };
+  const subject = String(b.subject || '').trim();
+  const text = String(b.body || '').trim();
+  if (!subject || !text) return { ok: false, error: 'Write a subject and a message first.' };
+  const found = findLead_(b.leadId);
+  if (!found) return { ok: false, error: 'No lead ' + b.leadId };
+  if (DO_NOT_EMAIL.test(found.row['Outreach Status'])) return { ok: false, error: 'This lead is marked ' + found.row['Outreach Status'] + '.' };
+  if (rows_('Email Log').some((r) => String(r.To).toLowerCase() === to)) return { ok: false, error: to + ' has already been emailed.' };
+  if (st.sentToday >= st.limit) return { ok: false, error: 'Today\'s limit of ' + st.limit + ' emails is reached.' };
+  const full = text + (s.email_signature ? '\n\n' + s.email_signature : '') +
+    '\n\nIf this isn\'t relevant, just reply "no" and I won\'t write again.';
+  const msg = GmailApp.createDraft(to, subject, full, s.sender_name ? { name: s.sender_name } : {}).send();
+  const threadId = msg.getThread().getId();
+  const now = fmtDateTime_(new Date());
+  appendObjects_('Email Log', EMAIL_LOG_HEADERS, [{
+    'Time': now, 'Lead ID': b.leadId, 'Company': found.row.Company, 'To': to, 'Subject': subject,
+    'Status': 'Sent', 'Thread ID': "'" + threadId, 'Replied At': '', 'Reply Snippet': '',
+  }]);
+  updateObject_(found.tab, found.row._row, {
+    'Business Email': found.row['Business Email'] || to, 'Email Subject': subject, 'Email Body': text,
+    'Sent At': now, 'Thread ID': "'" + threadId, 'Outreach Status': 'Sent', 'Last Updated': now,
+  });
+  return { ok: true, message: 'Sent to ' + to + ' (' + (st.sentToday + 1) + ' of ' + st.limit + ' today).' };
+}
+
+/** Replies and bounces on sent threads go to the lead and the Email Log. */
+function checkReplies_() {
+  const pending = rows_('Email Log').filter((r) => r['Thread ID'] && r.Status === 'Sent');
+  if (!pending.length) return { ok: true, replies: 0 };
+  const me = String(Session.getEffectiveUser().getEmail() || '').toLowerCase();
+  let replies = 0;
+  pending.slice(-300).forEach((r) => {
+    let thread = null;
+    try { thread = GmailApp.getThreadById(String(r['Thread ID'])); } catch (err) { return; }
+    if (!thread) return;
+    const reply = thread.getMessages().slice(1).filter((m) => !me || String(m.getFrom()).toLowerCase().indexOf(me) < 0)[0];
+    if (!reply) return;
+    replies++;
+    const bounced = /mailer-daemon|postmaster/i.test(reply.getFrom());
+    const snippet = String(reply.getPlainBody() || '').split(/\n>|\nOn .{5,120} wrote:/)[0].replace(/\s+/g, ' ').trim().slice(0, 300);
+    const when = fmtDateTime_(reply.getDate());
+    updateObject_('Email Log', r._row, { 'Status': bounced ? 'Bounced' : 'Replied', 'Replied At': when, 'Reply Snippet': snippet });
+    const found = findLead_(r['Lead ID']);
+    if (!found) return;
+    const upd = { 'Replied At': when, 'Reply Snippet': snippet, 'Last Updated': fmtDateTime_(new Date()) };
+    if (bounced) { upd['Outreach Status'] = 'Bounced'; upd['Email Status'] = 'bounced'; }
+    else if (/^(Sent|Not Contacted|Draft Ready)$/.test(found.row['Outreach Status'])) upd['Outreach Status'] = 'Replied';
+    updateObject_(found.tab, found.row._row, upd);
+  });
+  return { ok: true, replies: replies };
+}
+
 // ── API (web app) ─────────────────────────────────────────────────────────
 
-const DASHBOARD_FIELDS = ['Qualification', 'Outreach Status', 'Notes', 'Company Size'];
+const DASHBOARD_FIELDS = ['Qualification', 'Outreach Status', 'Notes', 'Company Size', 'Website', 'Decision Maker',
+  'Title', 'Business Email', 'Phone', 'Email Subject', 'Email Body'];
 const BRIDGE_FIELDS = ['Company', 'Website', 'Domain', 'Company Size', 'Decision Maker', 'Title',
-  'Business Email', 'Email Status', 'Outreach Status', 'Sellbird ID', 'Lead Score', 'Qualification', 'Notes'];
+  'Business Email', 'Email Status', 'Outreach Status', 'Sellbird ID', 'Lead Score', 'Qualification', 'Notes', 'Phone'];
 
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
@@ -816,6 +1176,7 @@ function applyLeadUpdate_(leadId, fields, allowed) {
   const clean = {};
   Object.keys(fields || {}).forEach((k) => { if (allowed.indexOf(k) >= 0) clean[k] = fields[k]; });
   if (clean.Domain) clean.Domain = normalizeDomain(clean.Domain);
+  if (clean.Phone && /^[+=]/.test(clean.Phone)) clean.Phone = "'" + clean.Phone;
   clean['Last Updated'] = fmtDateTime_(new Date());
   updateObject_(found.tab, found.row._row, clean);
   if (clean['Outreach Status'] === 'Interested') {
@@ -836,6 +1197,8 @@ function handle_(body) {
       now: fmtDateTime_(new Date()),
       leads: leads,
       interested: rows_('Interested Leads'),
+      emailLog: rows_('Email Log').slice(-1000),
+      sending: sendingState_(s),
       summary: rows_('Daily Summary'),
       history: rows_('Discovery History').slice(-500),
       settings: rows_('Settings').map((r) => Object.assign(r, { Value: s[String(r.Key)] })),
@@ -864,6 +1227,19 @@ function handle_(body) {
     return runBatch_('manual');
   }
   if (action === 'updateLead') return applyLeadUpdate_(body.leadId, body.fields, DASHBOARD_FIELDS);
+  if (action === 'sendEmail') return withLock_(() => sendEmail_(body));
+  if (action === 'checkReplies') {
+    const out = withLock_(() => checkReplies_());
+    return out.ok ? { ok: true, message: out.replies + ' new replies or bounces.' } : out;
+  }
+  if (action === 'pauseSending') { setSetting_('sending_paused', 'TRUE'); return { ok: true, message: 'Sending paused.' }; }
+  if (action === 'resumeSending') { setSetting_('sending_paused', 'FALSE'); return { ok: true, message: 'Sending resumed.' }; }
+  if (action === 'findContacts') {
+    const s = settings_();
+    const out = withLock_(() => enrichLeads_(Math.min(Number(s.enrich_per_batch) || 6, 5), Date.now() + 150000));
+    if (out.ok === false) return out;
+    return { ok: true, message: 'Checked ' + out.checked + ' companies: ' + out.found + ' websites, ' + out.emails + ' emails.' };
+  }
   if (action === 'updateSetting') {
     if (EDITABLE_SETTINGS.indexOf(body.key) < 0) return { ok: false, error: 'That setting is not editable here.' };
     setSetting_(body.key, body.value);

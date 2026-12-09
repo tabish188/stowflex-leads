@@ -142,3 +142,10 @@ table.leads td:nth-child(2) { min-width: 150px; }
   .hbar { grid-template-columns: 96px 1fr 32px; }
   .kv { grid-template-columns: 1fr; }
 }
+.drawer-card .card { margin-top: 14px; box-shadow: none; }
+.drawer-card .card h3 { margin-bottom: 10px; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid-2 .span2 { grid-column: 1 / -1; }
+.pre { white-space: pre-wrap; }
+.card.reply { background: var(--good-bg); border-color: transparent; margin-top: 10px; }
+@media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }

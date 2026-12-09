@@ -91,14 +91,18 @@ One static page, hosted on GitHub Pages, in a clean light theme that fits phones
 
 - **Overview**: totals, new today, qualified, interested, by segment, by city, last 14 days of discovery.
 - **Manufacturers, Distributors, E-commerce & D2C, All Prospects**: searchable, filterable tables (city, signal type, qualification, outreach, minimum score) with the evidence link on every row, and a CSV export of what is filtered.
+- **Lead panel**: the company's contact (person, email, phone, website, editable) and an **email box** with a draft built from the news, which you edit and send with **Send email**.
+- **Emails**: every email sent, its status (Sent, Replied, Bounced), the reply's first lines, sent today against the daily limit, Check replies now, Pause sending.
 - **Interested Leads**, **Discovery History**: tables with search and CSV export.
 - **Settings**: the Settings tab, with the access token stored in this browser only.
-- **Controls** (top bar): Approve today's discovery, Run a batch now, Pause / Resume discovery.
+- **Controls** (top bar): Approve today's discovery, Run a batch now, Find contacts, Pause / Resume discovery.
 - Each lead row can be marked Qualified, Rejected or Interested; the change is written to the Sheet.
 
 ## 4. What works without payment
 
-- Discovery of new companies from Google News RSS, which is free and needs no key, across the 3 segments and 7 cities, every day, laptop off.
+- Discovery of new companies from Google News RSS, which is free and needs no key, across the 3 segments and 8 cities (Kolkata added), every day, laptop off. Searches aim at MSMEs and small brands (seed and pre-seed rounds, SME IPOs, first units, small distributors), and with `target_size` = `small` a company the news shows is large (a well-known group, a multinational, a ₹100 crore+ deal, a listed company) is skipped. Company Size says why: "Small (seed in the news)".
+- Contacts, laptop off: after each batch, the script guesses each company's domain from its name, accepts it only if the homepage shows the full name and India, and takes the email and phone the site itself publishes (including Cloudflare-hidden addresses and the contact page). Email Status says "on site", meaning published by the company, not verified. In a live test on 10 new leads: 6 websites, 5 emails on the company's own domain.
+- Sending, laptop off: **Send email** on a lead sends it from your Gmail, once per address, within `daily_send_limit` (20), never to Not Interested, Do Not Email or Bounced leads, with a one-line opt-out added. Every hour the script reads the thread for a reply or bounce and records it on the lead and the Emails page.
 - Signals with evidence: new facilities, warehouse expansion, business expansion, distribution expansion, funding and growth, and hiring news.
 - Scoring, deduplication, re-surfacing on a new signal, discovery history, daily summary.
 - Morning approval email, discovery only after approval, pause and resume, all in Asia/Kolkata.
@@ -124,10 +128,12 @@ Expect roughly 20–40 new companies on the first day, then fewer as the same ne
 | Sellbird running with your laptop off | Not possible free. Claude cloud sessions are temporary: each starts fresh and loses Sellbird's local database. | Leave Sellbird for when the PC is on. Discovery still runs in Apps Script. A free always-on host would need your own account and is not set up here. |
 | Verified emails at Google Workspace / Microsoft 365 companies | Free SMTP checks can't verify these. Such addresses stay labelled "guess" or "risky", and Sellbird never sends to a guess. | Reoon's free tier (600 checks a month) needs a free sign-up, which you would do yourself. |
 | Hiring signals from Naukri or LinkedIn | No free API. Only hiring news, and careers pages Sellbird reads on your PC. | None free. |
-| Company size | No free source | Left blank, never guessed |
+| Company size | No free source of headcount or revenue | Only what the news says (seed round, SME IPO, ₹ amount, multinational); otherwise blank |
+| Decision-maker names | Company websites rarely name the owner where a script can read it | Add the name from LinkedIn or a call in the lead's Contact box; Sellbird can try on your PC |
+| Verified emails | "on site" means the company publishes it, which is usually reliable, but nothing checks the mailbox | A bounce is caught and the lead is marked Bounced. Reoon's free tier would check first; it needs your own sign-up |
 | Websites for news-found companies | Free keyless web search did not work from this PC in testing (DuckDuckGo and Google returned nothing, Bing returned unrelated links). The bridge therefore guesses domains from the name and accepts one only if its homepage shows the full company name and mentions India. In the test that matched 8 of 12. A one-word name gets a "please confirm" note. | TinyFish's free key (no card, a sign-up you would do) makes search work: put `TINYFISH_API_KEY` in Sellbird's `.env` |
 | Google quotas | Apps Script free quota: 20,000 web fetches a day and 90 minutes of trigger time a day on a free Gmail account. Workspace accounts get more. | The defaults stay well inside these. |
-| Sending email | Needs your mailbox, a postal address in Sellbird's config, and your PC on | — |
+| Sending from your main stownest.com mailbox | Works, but cold email from a main domain can hurt its reputation if many go unanswered | Keep the daily limit low (20) and write personally. A separate sending domain is the safer long-term setup |
 
 ## 6. Setup
 
@@ -169,12 +175,18 @@ You do these steps; each needs your own Google, GitHub or PC login.
 ```
 node tests/discovery.test.js --live      # parsing and scoring against live Google News
 node tests/appscript.sim.test.js         # the whole Apps Script backend with simulated Google services
+node tests/enrich.live.test.js           # the contact finder on real company sites (after --live)
 ```
 
 The bridge test needs a stand-in Sheet and a throwaway Sellbird home; see the top of `tests/mock_sheet_api.py`.
 
+### After changing Code.gs
+
+Paste it into the Apps Script editor and save, choose **setup** in the Run list and run it once (it adds new columns, tabs and settings, and asks for Gmail permission), then **Deploy → Manage deployments → Edit → Version: New version → Deploy**. The web app URL stays the same.
+
 ### Daily routine
 
-- 08:00 IST: an email asks you to approve. Open the dashboard and press **Approve today**.
-- 09:00–19:00 IST: discovery runs one batch an hour until all segment × city searches are done.
+- 08:00 IST: an email to the Sheet owner's inbox (or `notify_email`) asks you to approve. Open the dashboard and press **Approve today**.
+- 09:00–19:00 IST: discovery runs one batch an hour until all segment × city searches are done, then keeps finding contacts. You don't press Run a batch now; it's only for seeing results at once.
+- Evening: open leads, check the evidence, edit the draft and press **Send email** on the good ones. Replies show on the Emails page within the hour; answer them in Gmail.
 - When your PC is on: run the bridge `sync`, review drafts in Sellbird's Outbox, approve what should go.

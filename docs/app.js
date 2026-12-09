@@ -8,9 +8,11 @@
     'Company Size', 'Buying Signal', 'Signal Type', 'Evidence URL', 'Evidence Date', 'Source',
     'Warehousing Need', 'StowFlex Service', 'Decision Maker', 'Title', 'Business Email', 'Email Status',
     'Lead Score', 'Qualification', 'Outreach Status', 'First Discovered', 'Last Signal Date',
-    'Last Updated', 'Notes', 'Sellbird ID'];
+    'Last Updated', 'Notes', 'Sellbird ID', 'Phone', 'Email Subject', 'Email Body', 'Sent At', 'Thread ID',
+    'Replied At', 'Reply Snippet'];
   const QUALIFICATION = ['New', 'New Signal', 'Needs Review', 'Qualified', 'Rejected'];
-  const OUTREACH = ['Not Contacted', 'Draft in Outbox', 'Sent', 'Replied', 'Interested', 'Not Interested'];
+  const OUTREACH = ['Not Contacted', 'Draft Ready', 'Sent', 'Replied', 'Interested', 'Not Interested', 'Bounced', 'Do Not Email'];
+  const CITIES = ['Bangalore', 'Chennai', 'Hyderabad', 'Coimbatore', 'Mumbai', 'Pune', 'Delhi NCR', 'Kolkata'];
   const STORE = 'stowflex-dashboard';
   const DEMO = new URLSearchParams(location.search).has('demo');
 
@@ -35,9 +37,9 @@
   function today() { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date()); }
   function num(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
   function pillClass(v) {
-    if (/^(Qualified|Interested|verified|Replied)$/i.test(v)) return 'good';
-    if (/^(New Signal|Needs Review|risky|guess|Draft in Outbox)$/i.test(v)) return 'warn';
-    if (/^(Rejected|invalid|Not Interested)$/i.test(v)) return 'bad';
+    if (/^(Qualified|Interested|verified|Replied|on site)$/i.test(v)) return 'good';
+    if (/^(New Signal|Needs Review|risky|guess|Draft Ready|on site \(free mailbox\))$/i.test(v)) return 'warn';
+    if (/^(Rejected|invalid|Not Interested|Bounced|Do Not Email)$/i.test(v)) return 'bad';
     return '';
   }
   function pill(v) { return v ? '<span class="pill ' + pillClass(v) + '">' + esc(v) + '</span>' : ''; }
@@ -73,6 +75,8 @@
       d.settings.forEach((s) => { if (s.Key === extra.key) s.Value = extra.value; });
       return { ok: true };
     }
+    if (action === 'sendEmail') return { ok: false, error: 'Demo mode: nothing is sent.' };
+    if (/^(findContacts|checkReplies|pauseSending|resumeSending)$/.test(action)) return { ok: true, message: 'Demo mode: nothing changes.' };
     return { ok: false, error: 'Not in demo' };
   }
 
@@ -113,6 +117,7 @@
       if (LEAD_TABS.includes(v)) count = (d.leads[v] || []).length;
       if (v === 'all') count = allLeads().length;
       if (v === 'interested') count = (d.interested || []).length;
+      if (v === 'emails') count = (d.emailLog || []).length;
       a.innerHTML = esc(a.dataset.label) + (count !== '' ? ' <span class="count">' + count + '</span>' : '');
     });
     const st = d.state || {};
@@ -125,16 +130,17 @@
     const banner = $('#banner');
     banner.hidden = true;
     if (DEMO) { banner.hidden = false; banner.className = 'banner'; banner.textContent = 'Demo data from a real test sweep of Google News. Nothing you press here changes a sheet.'; }
-    else if (!st.approvedToday && st.approvalRequired && !st.paused) { banner.hidden = false; banner.className = 'banner warn'; banner.textContent = 'Discovery runs only after you approve today. Emails to prospects are approved separately in Sellbird.'; }
+    else if (!st.approvedToday && st.approvalRequired && !st.paused) { banner.hidden = false; banner.className = 'banner warn'; banner.textContent = 'Discovery runs only after you approve today. A prospect email goes only when you press Send on that lead.'; }
     $('#nav-foot').textContent = DEMO ? 'Demo mode' : 'Synced ' + (d.now || '');
 
-    const titles = { overview: 'Overview', all: 'All prospects', interested: 'Interested leads', history: 'Discovery history', settings: 'Settings' };
+    const titles = { overview: 'Overview', all: 'All prospects', interested: 'Interested leads', emails: 'Emails', history: 'Discovery history', settings: 'Settings' };
     $('#view-title').textContent = titles[state.view] || state.view;
     const v = $('#view');
     if (state.view === 'overview') v.innerHTML = overview();
     else if (state.view === 'interested') v.innerHTML = simpleTable('interested', d.interested || [], ['Company', 'Segment', 'City', 'Contact', 'Email', 'Reply Summary', 'Reply Date', 'Next Step', 'Updated']);
     else if (state.view === 'history') v.innerHTML = simpleTable('history', (d.history || []).slice().reverse(), ['Time', 'Trigger', 'Segment', 'City', 'Articles', 'New', 'Duplicates', 'Status', 'Error', 'Query']);
     else if (state.view === 'settings') v.innerHTML = settingsView();
+    else if (state.view === 'emails') v.innerHTML = emailsView();
     else v.innerHTML = leadView(state.view);
     bindView();
   }
@@ -145,15 +151,19 @@
     const newToday = leads.filter((r) => String(r['First Discovered']).slice(0, 10) === t).length;
     const qualified = leads.filter((r) => r.Qualification === 'Qualified').length;
     const review = leads.filter((r) => /^(New|New Signal|Needs Review)$/.test(r.Qualification)).length;
-    const enrich = leads.filter((r) => !r.Website && r.Qualification !== 'Rejected').length;
-    const withEmail = leads.filter((r) => r['Email Status'] === 'verified').length;
+    const withEmail = leads.filter((r) => r['Business Email']).length;
+    const withPhone = leads.filter((r) => r.Phone).length;
+    const withSite = leads.filter((r) => r.Website).length;
+    const log = state.data.emailLog || [];
+    const snd = state.data.sending || {};
+    const replied = log.filter((r) => r.Status === 'Replied').length;
     const tiles = [
-      ['Total prospects', leads.length, 'across 3 segments'],
-      ['New today', newToday, t],
+      ['Total prospects', leads.length, newToday + ' new today'],
       ['To review', review, 'New, New Signal, Needs Review'],
       ['Qualified', qualified, 'marked by you'],
-      ['Verified emails', withEmail, enrich + ' awaiting Sellbird'],
-      ['Interested', (state.data.interested || []).length, 'from replies'],
+      ['Emails found', withEmail, withSite + ' websites · ' + withPhone + ' phones'],
+      ['Emails sent', log.length, (snd.sentToday || 0) + ' of ' + (snd.limit || 20) + ' today'],
+      ['Replies', replied, (state.data.interested || []).length + ' interested'],
     ].map(([l, v, s]) => '<div class="tile"><div class="label">' + esc(l) + '</div><div class="value">' + esc(v) + '</div><div class="sub">' + esc(s) + '</div></div>').join('');
 
     const count = (key, order) => {
@@ -187,7 +197,7 @@
     return '<div class="tiles">' + tiles + '</div>' +
       '<div class="grid2">' +
       '<div class="card"><h3>Prospects by segment</h3>' + hbars(count('Segment', ['Manufacturer', 'Distributor', 'E-commerce & D2C'])) + '</div>' +
-      '<div class="card"><h3>Prospects by city</h3>' + hbars(count('City', ['Bangalore', 'Chennai', 'Hyderabad', 'Coimbatore', 'Mumbai', 'Pune', 'Delhi NCR'])) + '</div>' +
+      '<div class="card"><h3>Prospects by city</h3>' + hbars(count('City', CITIES)) + '</div>' +
       '<div class="card"><h3>New leads per day, last 14 days</h3>' + vbars + '</div>' +
       '<div class="card"><h3>Prospects by signal</h3>' + hbars(count('Signal Type')) + '</div>' +
       '</div>' +
@@ -230,7 +240,7 @@
       '<select id="f-signal">' + options(uniq('Signal Type'), f.signal, 'All signals') + '</select>' +
       '<select id="f-qual">' + options(QUALIFICATION, f.qual, 'Any qualification') + '</select>' +
       '<select id="f-outreach">' + options(OUTREACH, f.outreach, 'Any outreach') + '</select>' +
-      '<select id="f-email">' + options(['verified', 'risky', 'guess', 'invalid', 'not found'], f.email, 'Any email status') + '</select>' +
+      '<select id="f-email">' + options(['on site', 'on site (free mailbox)', 'verified', 'bounced'], f.email, 'Any email') + '</select>' +
       '<input type="number" id="f-min" min="0" max="100" placeholder="Min score" value="' + esc(f.min || '') + '" style="width:100px">' +
       '<button class="btn" id="export">Export CSV (' + shown.length + ')</button>' +
       '</div>';
@@ -241,7 +251,13 @@
       if (k === 'Lead Score') return '<td class="num score">' + esc(r[k]) + '</td>';
       if (k === 'Company') return '<td><strong>' + esc(r.Company) + '</strong><div class="sub">' + (r.Website ? link(r.Website, r.Domain || r.Website) : 'website not found yet') + ' · ' + esc(r.Industry) + '</div></td>';
       if (k === 'Buying Signal') return '<td class="signal">' + link(r['Evidence URL'], r['Buying Signal']) + '<div class="sub">' + esc(r.Source) + ' · ' + esc(r['Evidence Date']) + '</div></td>';
-      if (k === 'Decision Maker') return '<td>' + (r['Decision Maker'] ? esc(r['Decision Maker']) + '<div class="sub">' + esc(r.Title) + '</div><div class="sub">' + esc(r['Business Email']) + ' ' + pill(r['Email Status']) + '</div>' : '<span class="muted">not found yet</span>') + '</td>';
+      if (k === 'Decision Maker') {
+        const bits = [];
+        if (r['Decision Maker']) bits.push(esc(r['Decision Maker']) + (r.Title ? '<div class="sub">' + esc(r.Title) + '</div>' : ''));
+        if (r['Business Email']) bits.push('<div class="sub">' + esc(r['Business Email']) + '</div>');
+        if (r.Phone) bits.push('<div class="sub">' + esc(r.Phone) + '</div>');
+        return '<td>' + (bits.length ? bits.join('') : '<span class="muted">not found yet</span>') + '</td>';
+      }
       if (k === 'Qualification' || k === 'Outreach Status') return '<td>' + pill(r[k]) + '</td>';
       return '<td>' + esc(r[k]) + '</td>';
     }).join('') + '</tr>').join('');
@@ -262,7 +278,8 @@
       '<div class="table-wrap">' + (shown.length ? '<table><thead><tr>' + cols.map((c) => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table>' : '<div class="empty">Nothing here yet.</div>') + '</div>';
   }
 
-  const EDITABLE = ['cities', 'queries_per_batch', 'lookback_days', 'run_hours', 'resurface_after_days', 'min_score_qualified', 'notify_email', 'dashboard_url'];
+  const EDITABLE = ['cities', 'queries_per_batch', 'lookback_days', 'run_hours', 'resurface_after_days', 'min_score_qualified', 'notify_email', 'dashboard_url',
+    'target_size', 'enrich_per_batch', 'sender_name', 'email_signature', 'pitch_line', 'daily_send_limit'];
   function settingsView() {
     const rows = (state.data.settings || []).filter((s) => !/^cursor_/.test(s.Key));
     const body = rows.map((s) => {
@@ -273,29 +290,126 @@
     }).join('');
     return '<div class="card" style="margin-bottom:16px"><h3>Connection</h3><p class="muted">' + (DEMO ? 'Demo mode: not connected to a sheet.' : 'Connected to ' + esc((state.cfg.url || '').replace(/(macros\/s\/.{6}).*(\/exec)/, '$1…$2')) + '. The token is stored in this browser only.') + '</p><button class="btn" id="disconnect">' + (DEMO ? 'Leave demo' : 'Disconnect this browser') + '</button></div>' +
       '<div class="table-wrap"><table><thead><tr><th>Setting</th><th>Value</th><th></th></tr></thead><tbody>' + body + '</tbody></table></div>' +
-      '<p class="muted small">All times are Asia/Kolkata. The approval switch and the pause switch are the buttons at the top. Email sending is approved separately, in Sellbird\'s Outbox.</p>';
+      '<p class="muted small">All times are Asia/Kolkata. The approval and pause switches are the buttons at the top. Prospect emails go only when you press Send on a lead; pause sending on the Emails page.</p>';
+  }
+
+  // ── Emails page ──
+  function emailsView() {
+    const log = (state.data.emailLog || []).slice().reverse();
+    const snd = state.data.sending || {};
+    const n = (st) => log.filter((r) => r.Status === st).length;
+    const tiles = [
+      ['Sent today', (snd.sentToday || 0) + ' / ' + (snd.limit || 20), 'daily limit in Settings'],
+      ['Sent in total', log.length, ''],
+      ['Replied', n('Replied'), 'replies are checked every hour'],
+      ['Bounced', n('Bounced'), 'address did not exist'],
+    ].map(([l, v, sub]) => '<div class="tile"><div class="label">' + esc(l) + '</div><div class="value">' + esc(v) + '</div><div class="sub">' + esc(sub) + '</div></div>').join('');
+    const q = (state.filters.q_emails || '').toLowerCase();
+    const shown = log.filter((r) => !q || ['Company', 'To', 'Subject', 'Status', 'Reply Snippet'].some((c) => String(r[c] || '').toLowerCase().includes(q)));
+    state.shown = shown; state.shownCols = ['Time', 'Company', 'To', 'Subject', 'Status', 'Replied At', 'Reply Snippet'];
+    const body = shown.map((r) => '<tr class="clickable" data-lead="' + esc(r['Lead ID']) + '"><td>' + esc(r.Time) + '</td><td><strong>' + esc(r.Company) + '</strong></td><td>' + esc(r.To) + '</td><td>' + esc(r.Subject) + '</td><td>' + pill(r.Status) + '</td><td>' + esc(r['Replied At']) + '</td><td class="signal">' + esc(r['Reply Snippet']) + '</td></tr>').join('');
+    return '<div class="tiles">' + tiles + '</div>' +
+      (snd.paused ? '<div class="banner warn">Sending is paused. No prospect email can go out until you resume.</div>' : '') +
+      '<div class="filters"><input type="search" id="f-simple" data-kind="emails" placeholder="Search emails…" value="' + esc(state.filters.q_emails || '') + '">' +
+      '<button class="btn" id="e-check">Check replies now</button>' +
+      '<button class="btn" id="e-pause">' + (snd.paused ? 'Resume sending' : 'Pause sending') + '</button>' +
+      '<button class="btn" id="export-simple">Export CSV (' + shown.length + ')</button></div>' +
+      '<div class="table-wrap">' + (shown.length ? '<table><thead><tr><th>Sent</th><th>Company</th><th>To</th><th>Subject</th><th>Status</th><th>Replied</th><th>Reply</th></tr></thead><tbody>' + body + '</tbody></table>' :
+        '<div class="empty">No emails sent yet. Open a lead with an email address and press Send.</div>') + '</div>';
   }
 
   // ── Lead drawer ──
+  function settingMap() {
+    const m = {};
+    (state.data.settings || []).forEach((r) => { m[r.Key] = r.Value; });
+    return m;
+  }
+  /** A starting draft: what the news said, one line about StowFlex, one question. Edit before sending. */
+  function draftFor(r) {
+    const set = settingMap();
+    const first = String(r['Decision Maker'] || '').trim().split(/\s+/)[0];
+    const subject = r['Email Subject'] || 'Storage and fulfilment for ' + r.Company;
+    const body = r['Email Body'] || [
+      first ? 'Hi ' + first + ',' : 'Hi ' + r.Company + ' team,',
+      '',
+      'I saw the news: "' + r['Buying Signal'] + '"' + (r.Source ? ' (' + r.Source + ')' : '') + '. Congratulations.',
+      '',
+      'Growth like this usually means more stock to store and ship' + (r.City ? ' around ' + r.City : '') + '. ' + (set.pitch_line || ''),
+      '',
+      'Would a short note on options and costs for ' + r.Company + ' be useful?',
+      '',
+      'Regards,',
+      set.sender_name || '',
+    ].join('\n').trim();
+    return { subject: subject, body: body };
+  }
+
   function openLead(id) {
     const r = allLeads().find((x) => x['Lead ID'] === id);
     if (!r) return;
-    const fields = ['Segment', 'Industry', 'City', 'Company Size', 'Signal Type', 'Evidence Date', 'Source', 'Warehousing Need', 'StowFlex Service', 'Decision Maker', 'Title', 'Business Email', 'Email Status', 'Lead Score', 'First Discovered', 'Last Signal Date', 'Last Updated', 'Lead ID'];
+    const fields = ['Segment', 'Industry', 'City', 'Company Size', 'Signal Type', 'Evidence Date', 'Source', 'Warehousing Need', 'StowFlex Service', 'Email Status', 'Lead Score', 'First Discovered', 'Last Updated', 'Lead ID'];
+    const sentAlready = !!r['Sent At'];
+    const blocked = /^(Not Interested|Do Not Email|Bounced)$/.test(r['Outreach Status']);
+    const draft = draftFor(r);
+    const snd = state.data.sending || {};
+    let emailBox;
+    if (sentAlready) {
+      emailBox = '<div class="card"><h3>Email</h3><div class="small muted">Sent ' + esc(r['Sent At']) + ' to ' + esc(r['Business Email']) + '</div>' +
+        '<div style="margin:6px 0"><strong>' + esc(r['Email Subject']) + '</strong></div><div class="pre small">' + esc(r['Email Body']) + '</div>' +
+        (r['Replied At'] ? '<div class="card reply"><div class="small muted">Reply · ' + esc(r['Replied At']) + '</div>' + esc(r['Reply Snippet']) + '<div class="small muted" style="margin-top:6px">Read and answer it in Gmail.</div></div>' : '<div class="small muted" style="margin-top:8px">No reply yet. Replies are checked every hour.</div>') + '</div>';
+    } else if (blocked) {
+      emailBox = '<div class="card"><h3>Email</h3><p class="muted">This lead is marked ' + esc(r['Outreach Status']) + ', so it cannot be emailed.</p></div>';
+    } else {
+      emailBox = '<div class="card"><h3>Email</h3>' +
+        '<label>To<input id="e-to" type="email" value="' + esc(r['Business Email']) + '" placeholder="Find or type an email address"></label>' +
+        '<label style="margin-top:10px">Subject<input id="e-subject" value="' + esc(draft.subject) + '"></label>' +
+        '<label style="margin-top:10px">Message<textarea id="e-body" rows="11">' + esc(draft.body) + '</textarea></label>' +
+        '<p class="muted small">Sent from your Gmail. Your signature and a one-line "reply no and I won\'t write again" are added. ' + esc((snd.sentToday || 0) + ' of ' + (snd.limit || 20)) + ' sent today.</p>' +
+        '<div class="row-actions"><button class="btn primary" id="e-send"' + (snd.paused ? ' disabled' : '') + '>Send email</button><button class="btn" id="e-save">Save draft</button></div></div>';
+    }
     $('#drawer-body').innerHTML =
       '<h3 id="drawer-title">' + esc(r.Company) + '</h3>' +
       '<div class="muted">' + (r.Website ? link(r.Website) : 'Website not found yet') + '</div>' +
       '<div class="card" style="margin-top:16px"><div class="small muted">Buying signal</div><div style="margin:4px 0 6px">' + esc(r['Buying Signal']) + '</div>' + link(r['Evidence URL'], 'Open the evidence') + '</div>' +
+      '<div class="card"><h3>Contact</h3><div class="grid-2">' +
+      '<label>Person<input id="c-dm" value="' + esc(r['Decision Maker']) + '" placeholder="Owner, founder, MD"></label>' +
+      '<label>Title<input id="c-title" value="' + esc(r.Title) + '"></label>' +
+      '<label>Email<input id="c-email" type="email" value="' + esc(r['Business Email']) + '"></label>' +
+      '<label>Phone<input id="c-phone" value="' + esc(r.Phone) + '"></label>' +
+      '<label class="span2">Website<input id="c-web" value="' + esc(r.Website) + '" placeholder="https://"></label></div>' +
+      '<p class="muted small">Found on the company\'s own website where possible. Add the owner\'s name from LinkedIn or a call.</p>' +
+      '<div class="row-actions"><button class="btn" id="c-save">Save contact</button></div></div>' +
+      emailBox +
       '<dl class="kv">' + fields.map((f) => '<dt>' + esc(f) + '</dt><dd>' + (f === 'Email Status' ? pill(r[f]) : esc(r[f])) + '</dd>').join('') + '</dl>' +
       '<label>Qualification<select id="d-qual">' + QUALIFICATION.map((q) => '<option' + (q === r.Qualification ? ' selected' : '') + '>' + esc(q) + '</option>').join('') + '</select></label>' +
       '<label style="margin-top:10px">Outreach status<select id="d-out">' + OUTREACH.map((q) => '<option' + (q === r['Outreach Status'] ? ' selected' : '') + '>' + esc(q) + '</option>').join('') + '</select></label>' +
       '<label style="margin-top:10px">Notes<textarea id="d-notes">' + esc(r.Notes) + '</textarea></label>' +
       '<div class="row-actions"><button class="btn primary" id="d-save">Save</button><button class="btn" id="d-qualify">Mark qualified</button><button class="btn" id="d-reject">Reject</button></div>' +
-      '<p class="muted small">Marking a lead Interested adds it to Interested leads. Nothing here sends an email.</p>';
+      '<p class="muted small">Marking a lead Interested adds it to Interested leads.</p>';
     $('#drawer').hidden = false;
-    const saveWith = (fields) => act('updateLead', { leadId: id, fields: fields }, 'Saved').then(() => { $('#drawer').hidden = true; });
+    const saveWith = (fields, msg) => act('updateLead', { leadId: id, fields: fields }, msg || 'Saved').then(() => { $('#drawer').hidden = true; });
     $('#d-save').onclick = () => saveWith({ 'Qualification': $('#d-qual').value, 'Outreach Status': $('#d-out').value, 'Notes': $('#d-notes').value });
     $('#d-qualify').onclick = () => saveWith({ 'Qualification': 'Qualified' });
     $('#d-reject').onclick = () => saveWith({ 'Qualification': 'Rejected' });
+    $('#c-save').onclick = () => {
+      const web = $('#c-web').value.trim();
+      saveWith({ 'Decision Maker': $('#c-dm').value.trim(), 'Title': $('#c-title').value.trim(), 'Business Email': $('#c-email').value.trim(), 'Phone': $('#c-phone').value.trim(), 'Website': web && !/^https?:\/\//i.test(web) ? 'https://' + web : web }, 'Contact saved');
+    };
+    if ($('#e-save')) {
+      $('#e-save').onclick = () => saveWith({ 'Email Subject': $('#e-subject').value, 'Email Body': $('#e-body').value, 'Outreach Status': r['Outreach Status'] === 'Not Contacted' ? 'Draft Ready' : r['Outreach Status'] }, 'Draft saved');
+      $('#e-send').onclick = async () => {
+        const to = $('#e-to').value.trim();
+        if (!to) { toast('Add an email address first.'); return; }
+        if (!confirm('Send this email to ' + to + ' now, from your Gmail?')) return;
+        const btn = $('#e-send'); btn.disabled = true; btn.textContent = 'Sending…';
+        try {
+          const out = await api('sendEmail', { leadId: id, to: to, subject: $('#e-subject').value, body: $('#e-body').value });
+          toast(out.message || 'Sent');
+          $('#drawer').hidden = true;
+          await refresh(true);
+        } catch (e) { toast(e.message); btn.disabled = false; btn.textContent = 'Send email'; }
+      };
+    }
   }
 
   // ── CSV ──
@@ -345,6 +459,10 @@
     v.querySelectorAll('[data-save]').forEach((b) => {
       b.onclick = () => act('updateSetting', { key: b.dataset.save, value: v.querySelector('[data-setting="' + b.dataset.save + '"]').value }, 'Setting saved');
     });
+    const chk = $('#e-check');
+    if (chk) chk.onclick = () => { chk.disabled = true; chk.textContent = 'Checking…'; act('checkReplies'); };
+    const ps = $('#e-pause');
+    if (ps) ps.onclick = () => act(state.data.sending && state.data.sending.paused ? 'resumeSending' : 'pauseSending');
     const dc = $('#disconnect');
     if (dc) dc.onclick = () => {
       if (DEMO) { location.href = location.pathname; return; }
@@ -368,6 +486,7 @@
     $('#btn-run').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Searching…'; act('runBatch').finally(() => { e.target.textContent = 'Run a batch now'; }); };
     $('#btn-pause').onclick = () => act(state.data && state.data.state.paused ? 'resume' : 'pause');
     $('#btn-refresh').onclick = () => refresh();
+    $('#btn-contacts').onclick = (e) => { e.target.disabled = true; e.target.textContent = 'Finding…'; act('findContacts').finally(() => { e.target.disabled = false; e.target.textContent = 'Find contacts'; }); };
     $('#drawer-close').onclick = () => { $('#drawer').hidden = true; };
     $('#drawer').onclick = (e) => { if (e.target.id === 'drawer') $('#drawer').hidden = true; };
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('#drawer').hidden = true; });

@@ -22,6 +22,7 @@ class Range {
   setValue(x) { this.sh.set(this.r, this.c, x); return this; }
   setNumberFormat(f) { for (let i = 0; i < this.nr; i++) for (let j = 0; j < this.nc; j++) this.sh.fmt[(this.r + i) + ':' + (this.c + j)] = f; return this; }
   setFontWeight() { return this; }
+  getValue() { return this.getValues()[0][0]; }
   setBackground() { return this; }
 }
 class Sheet {
@@ -41,6 +42,7 @@ class Sheet {
 const SheetDate = (iso) => new (vm.runInContext('Date', ctx))(iso);
 function sheetsParse(v) {
   if (typeof v !== 'string') return v;
+  if (v.charAt(0) === "'") return v.slice(1); // a leading apostrophe keeps text as typed
   let m;
   if ((m = v.match(/^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?$/))) return SheetDate(`${m[1]}-${m[2]}-${m[3]}T${m[4] || '00'}:${m[5] || '00'}:00+05:30`);
   if ((m = v.match(/^(\d{1,2})-(\d{1,2})$/)) && +m[1] <= 12) return SheetDate(`2026-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}T00:00:00+05:30`);
@@ -58,6 +60,19 @@ const ss = {
 const props = {};
 const cache = {};
 const mails = [];
+// Fake Gmail: sent threads, and replies the test adds to them.
+const gmail = { sent: [], threads: {} };
+const GmailApp = {
+  createDraft: (to, subject, body, opts) => ({
+    send: () => {
+      const id = 'th' + (gmail.sent.length + 1);
+      gmail.sent.push({ to, subject, body, opts, id });
+      gmail.threads[id] = [{ getFrom: () => 'Owner <owner@example.test>', getPlainBody: () => body, getDate: () => new Date() }];
+      return { getThread: () => ({ getId: () => id }) };
+    },
+  }),
+  getThreadById: (id) => (gmail.threads[id] ? { getMessages: () => gmail.threads[id] } : null),
+};
 const fmt = (d, tz, f) => {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(d).map((x) => [x.type, x.value]));
   return f.replace('yyyy', p.year).replace('MM', p.month).replace('dd', p.day).replace('HH', p.hour).replace('mm', p.minute).replace('ss', p.second).replace(/^H$/, String(Number(p.hour))).replace(/^M$/, String(Number(p.month))).replace(/^d$/, String(Number(p.day)));
@@ -80,6 +95,7 @@ const ctx = {
   },
   Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.test' }) },
   MailApp: { sendEmail: (to, subject) => mails.push({ to, subject }) },
+  GmailApp,
   Logger: { log: () => {} },
   console,
 };
@@ -89,7 +105,7 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
 
 (async () => {
   // Prefetch every search the day can run, so the synchronous fakes can serve them.
-  const queries = vm.runInContext('buildQueries(["Bangalore","Chennai","Hyderabad","Coimbatore","Mumbai","Pune","Delhi NCR"], 45)', ctx);
+  const queries = vm.runInContext('buildQueries(["Bangalore","Chennai","Hyderabad","Coimbatore","Mumbai","Pune","Delhi NCR","Kolkata"], 45)', ctx);
   for (const q of queries) {
     const url = vm.runInContext('newsUrl', ctx)(q);
     await new Promise((ok) => setTimeout(ok, 1200));
@@ -100,7 +116,7 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
 
   const token = ctx.setup();
   assert.ok(token && token.length >= 32, 'token issued');
-  for (const t of ['Manufacturers', 'Distributors', 'E-commerce & D2C', 'Interested Leads', 'Daily Summary', 'Discovery History', 'Settings', '_Articles']) {
+  for (const t of ['Manufacturers', 'Distributors', 'E-commerce & D2C', 'Interested Leads', 'Daily Summary', 'Discovery History', 'Settings', '_Articles', 'Email Log']) {
     assert.ok(sheets[t], 'tab ' + t);
   }
   assert.ok(sheets._Articles.hidden, '_Articles hidden');
@@ -131,6 +147,7 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
   const count = () => Object.values(post({ token, action: 'data' }).leads).reduce((n, t) => n + t.length, 0);
   const after1 = count();
   assert.strictEqual(data.state.cursor, 15);
+  assert.strictEqual(data.state.totalSearches, 40, '8 cities x 5 searches');
   console.log('Batch 1:', r1.message);
 
   // Run the rest of the day; no company may appear twice.
@@ -153,10 +170,33 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
 
   // Dashboard and bridge edits.
   const lead = all[0];
-  assert.ok(post({ token, action: 'updateLead', leadId: lead['Lead ID'], fields: { 'Qualification': 'Qualified', 'Business Email': 'x@y.z' } }).ok);
+  assert.ok(post({ token, action: 'updateLead', leadId: lead['Lead ID'], fields: { 'Qualification': 'Qualified', 'Phone': '+91 98450 12345', 'Lead Score': 100 } }).ok);
   let again = Object.values(post({ token, action: 'data' }).leads).flat().find((l) => l['Lead ID'] === lead['Lead ID']);
   assert.strictEqual(again.Qualification, 'Qualified');
-  assert.strictEqual(again['Business Email'], '', 'dashboard cannot write contact fields');
+  assert.strictEqual(again.Phone, '+91 98450 12345', 'a typed phone stays text, not a formula');
+  assert.notStrictEqual(again['Lead Score'], 100, 'dashboard cannot change the score');
+  assert.ok(all.every((l) => !/^Large/.test(l['Company Size'])), 'large companies are skipped by default');
+
+  // Prospect email: only on Send, once per address, inside the daily limit; replies recorded.
+  const other = all[1];
+  assert.match(post({ token, action: 'sendEmail', leadId: other['Lead ID'], to: 'not-an-email', subject: 's', body: 'b' }).error, /look right/);
+  const sent = post({ token, action: 'sendEmail', leadId: other['Lead ID'], to: 'Buyer@Example.test', subject: 'Storage', body: 'Hello' });
+  assert.ok(sent.ok, JSON.stringify(sent));
+  assert.strictEqual(gmail.sent.length, 1);
+  assert.match(gmail.sent[0].body, /reply "no"/, 'opt-out line added');
+  assert.match(post({ token, action: 'sendEmail', leadId: other['Lead ID'], to: 'buyer@example.test', subject: 'Again', body: 'Hi' }).error, /already been emailed/);
+  vm.runInContext('setSetting_("daily_send_limit", "1")', ctx);
+  assert.match(post({ token, action: 'sendEmail', leadId: all[2]['Lead ID'], to: 'two@example.test', subject: 's', body: 'b' }).error, /limit of 1/);
+  gmail.threads.th1.push({ getFrom: () => 'Buyer <buyer@example.test>', getPlainBody: () => 'Yes, send details.\nOn Mon, someone wrote:\n> Hello', getDate: () => new Date() });
+  assert.match(post({ token, action: 'checkReplies' }).message, /^1 /);
+  data = post({ token, action: 'data' });
+  const replied = Object.values(data.leads).flat().find((l) => l['Lead ID'] === other['Lead ID']);
+  assert.strictEqual(replied['Outreach Status'], 'Replied');
+  assert.strictEqual(replied['Reply Snippet'], 'Yes, send details.');
+  assert.strictEqual(data.emailLog[0].Status, 'Replied');
+  assert.strictEqual(data.sending.sentToday, 1);
+  assert.ok(post({ token, action: 'pauseSending' }).ok);
+  assert.match(post({ token, action: 'sendEmail', leadId: all[3]['Lead ID'], to: 'three@example.test', subject: 's', body: 'b' }).error, /paused/);
   assert.ok(post({ token, action: 'bridgeUpdate', updates: [{ leadId: lead['Lead ID'], fields: { 'Website': 'https://example.in', 'Domain': 'https://www.Example.in/', 'Outreach Status': 'Interested' } }] }).ok);
   data = post({ token, action: 'data' });
   again = Object.values(data.leads).flat().find((l) => l['Lead ID'] === lead['Lead ID']);
