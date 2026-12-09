@@ -431,9 +431,14 @@ function rows_(name) {
   const headers = values[0];
   return values.slice(1).map((r, i) => {
     const o = { _row: i + 2 };
-    headers.forEach((h, j) => { o[h] = r[j] instanceof Date ? fmtDateTime_(r[j]) : r[j]; });
+    headers.forEach((h, j) => { o[h] = r[j] instanceof Date ? fmtCell_(r[j]) : r[j]; });
     return o;
   });
+}
+
+/** Sheets turns "2026-12-09" into a date; give it back as the text it was. */
+function fmtCell_(d) {
+  return Utilities.formatDate(d, TZ, 'HH:mm') === '00:00' ? fmtDate_(d) : fmtDateTime_(d);
 }
 
 function appendObjects_(name, headers, objs) {
@@ -456,9 +461,26 @@ function fmtDate_(d) { return Utilities.formatDate(d || new Date(), TZ, 'yyyy-MM
 function fmtDateTime_(d) { return Utilities.formatDate(d || new Date(), TZ, 'yyyy-MM-dd HH:mm'); }
 function today_() { return fmtDate_(new Date()); }
 
+/**
+ * Settings are text. Sheets may have turned some into dates or booleans
+ * ("2026-12-09", "9-19" read as 19 September, "TRUE"), so read them back as text.
+ */
 function settings_() {
   const out = {};
-  for (const r of rows_('Settings')) out[String(r.Key)] = String(r.Value);
+  const sh = ss_().getSheetByName('Settings');
+  if (!sh || sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach((r) => {
+    const key = String(r[0]);
+    let v = r[1];
+    if (v instanceof Date) {
+      v = key === 'run_hours'
+        ? Number(Utilities.formatDate(v, TZ, 'M')) + '-' + Number(Utilities.formatDate(v, TZ, 'd'))
+        : fmtCell_(v);
+    } else if (typeof v === 'boolean') {
+      v = v ? 'TRUE' : 'FALSE';
+    }
+    if (key) out[key] = String(v);
+  });
   return out;
 }
 
@@ -466,8 +488,20 @@ function setSetting_(key, value) {
   const sh = sheet_('Settings', SETTINGS_HEADERS);
   const keys = sh.getLastRow() > 1 ? sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().map((r) => String(r[0])) : [];
   const i = keys.indexOf(key);
-  if (i >= 0) sh.getRange(i + 2, 2).setValue(String(value));
-  else sh.appendRow([key, String(value), '']);
+  const row = i >= 0 ? i + 2 : sh.getLastRow() + 1;
+  if (i < 0) sh.getRange(row, 1).setValue(key);
+  sh.getRange(row, 2).setNumberFormat('@').setValue(String(value));
+}
+
+/** Store every setting as plain text, repairing any Sheets already converted. */
+function repairSettings_() {
+  const s = settings_();
+  const sh = sheet_('Settings', SETTINGS_HEADERS);
+  if (sh.getLastRow() < 2) return;
+  const keys = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().map((r) => String(r[0]));
+  const range = sh.getRange(2, 2, keys.length, 1);
+  range.setNumberFormat('@');
+  range.setValues(keys.map((k) => [s[k] === undefined ? '' : s[k]]));
 }
 
 // ── Setup ─────────────────────────────────────────────────────────────────
@@ -481,6 +515,7 @@ function setup() {
   const st = sheet_('Settings', SETTINGS_HEADERS);
   const have = Object.keys(settings_());
   DEFAULT_SETTINGS.filter((r) => have.indexOf(r[0]) < 0).forEach((r) => st.appendRow(r));
+  repairSettings_();
   const art = sheet_('_Articles', ARTICLE_HEADERS);
   art.hideSheet();
   const blank = ss_().getSheetByName('Sheet1');
@@ -803,7 +838,7 @@ function handle_(body) {
       interested: rows_('Interested Leads'),
       summary: rows_('Daily Summary'),
       history: rows_('Discovery History').slice(-500),
-      settings: rows_('Settings'),
+      settings: rows_('Settings').map((r) => Object.assign(r, { Value: s[String(r.Key)] })),
       state: {
         today: today_(), approvedToday: s.approved_date === today_(),
         approvalRequired: String(s.approval_required).toUpperCase() === 'TRUE',

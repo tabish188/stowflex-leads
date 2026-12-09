@@ -20,12 +20,13 @@ class Range {
   }
   setValues(v) { v.forEach((row, i) => row.forEach((x, j) => this.sh.set(this.r + i, this.c + j, x))); return this; }
   setValue(x) { this.sh.set(this.r, this.c, x); return this; }
+  setNumberFormat(f) { for (let i = 0; i < this.nr; i++) for (let j = 0; j < this.nc; j++) this.sh.fmt[(this.r + i) + ':' + (this.c + j)] = f; return this; }
   setFontWeight() { return this; }
   setBackground() { return this; }
 }
 class Sheet {
-  constructor(name) { this.name = name; this.data = []; this.hidden = false; }
-  set(r, c, v) { while (this.data.length < r) this.data.push([]); const row = this.data[r - 1]; while (row.length < c) row.push(''); row[c - 1] = v; }
+  constructor(name) { this.name = name; this.data = []; this.hidden = false; this.fmt = {}; }
+  set(r, c, v) { v = this.fmt[r + ':' + c] === '@' ? v : sheetsParse(v); while (this.data.length < r) this.data.push([]); const row = this.data[r - 1]; while (row.length < c) row.push(''); row[c - 1] = v; }
   getLastRow() { let n = this.data.length; while (n && this.data[n - 1].every((x) => x === '')) n--; return n; }
   getLastColumn() { return Math.max(0, ...this.data.map((r) => r.length)); }
   getRange(r, c, nr, nc) { return new Range(this, r, c, nr || 1, nc || 1); }
@@ -33,6 +34,19 @@ class Sheet {
   appendRow(row) { const r = this.getLastRow() + 1; row.forEach((v, j) => this.set(r, j + 1, v)); }
   setFrozenRows() {}
   hideSheet() { this.hidden = true; }
+}
+// Like Google Sheets: text typed into a cell that isn't formatted as plain text
+// becomes a date, a boolean or a number (times are the spreadsheet's, IST).
+// Dates must come from the script's own sandbox so `instanceof Date` holds there.
+const SheetDate = (iso) => new (vm.runInContext('Date', ctx))(iso);
+function sheetsParse(v) {
+  if (typeof v !== 'string') return v;
+  let m;
+  if ((m = v.match(/^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?$/))) return SheetDate(`${m[1]}-${m[2]}-${m[3]}T${m[4] || '00'}:${m[5] || '00'}:00+05:30`);
+  if ((m = v.match(/^(\d{1,2})-(\d{1,2})$/)) && +m[1] <= 12) return SheetDate(`2026-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}T00:00:00+05:30`);
+  if (v === 'TRUE' || v === 'FALSE') return v === 'TRUE';
+  if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
+  return v;
 }
 const sheets = {};
 const ss = {
@@ -46,7 +60,7 @@ const cache = {};
 const mails = [];
 const fmt = (d, tz, f) => {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(d).map((x) => [x.type, x.value]));
-  return f.replace('yyyy', p.year).replace('MM', p.month).replace('dd', p.day).replace('HH', p.hour).replace('mm', p.minute).replace('ss', p.second).replace(/^H$/, String(Number(p.hour)));
+  return f.replace('yyyy', p.year).replace('MM', p.month).replace('dd', p.day).replace('HH', p.hour).replace('mm', p.minute).replace('ss', p.second).replace(/^H$/, String(Number(p.hour))).replace(/^M$/, String(Number(p.month))).replace(/^d$/, String(Number(p.day)));
 };
 const resp = (url) => {
   const hit = cache[url];
@@ -102,6 +116,12 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
   assert.strictEqual(mails.length, 1);
 
   assert.ok(post({ token, action: 'approve' }).ok);
+  const st = post({ token, action: 'data' });
+  assert.ok(st.state.approvedToday, 'approval survives Sheets turning the date into a date');
+  const setting = (k) => st.settings.find((r) => r.Key === k).Value;
+  assert.strictEqual(setting('run_hours'), '9-19', 'run_hours read back as text');
+  assert.strictEqual(setting('approval_required'), 'TRUE');
+  assert.ok(!sheets.Settings.data.some((r) => Object.prototype.toString.call(r[1]) === '[object Date]'), 'settings stored as text after setup');
   ctx.morningPrompt();
   assert.strictEqual(mails.length, 1, 'no reminder once approved');
 
