@@ -784,6 +784,25 @@ function rotateToken() {
 
 // ── Scheduling and approval ───────────────────────────────────────────────
 
+/**
+ * Run by hand to start over: removes every lead, the Interested list, the
+ * record of articles already read and the discovery history, and restarts
+ * today's searches. Settings, approval and the Email Log stay.
+ * The Sheet's version history (File > Version history) can bring them back.
+ */
+function resetLeads() {
+  const tabs = LEAD_TABS.concat(['Interested Leads', '_Articles', 'Discovery History']);
+  let removed = 0;
+  tabs.forEach((name) => {
+    const sh = ss_().getSheetByName(name);
+    if (!sh || sh.getLastRow() < 2) return;
+    if (LEAD_TABS.indexOf(name) >= 0) removed += sh.getLastRow() - 1;
+    sh.deleteRows(2, sh.getLastRow() - 1);
+  });
+  setSetting_('cursor_index', '0');
+  Logger.log('Removed ' + removed + ' leads. New ones come with the next batch (hourly 09:00-19:00 after approval), or press Run a batch now.');
+}
+
 function approvedToday_(s) {
   if (String(s.approval_required).toUpperCase() !== 'TRUE') return true;
   return s.approved_date === today_();

@@ -33,6 +33,7 @@ class Sheet {
   getRange(r, c, nr, nc) { return new Range(this, r, c, nr || 1, nc || 1); }
   getDataRange() { return new Range(this, 1, 1, this.getLastRow(), this.getLastColumn()); }
   appendRow(row) { const r = this.getLastRow() + 1; row.forEach((v, j) => this.set(r, j + 1, v)); }
+  deleteRows(start, n) { this.data.splice(start - 1, n); }
   setFrozenRows() {}
   hideSheet() { this.hidden = true; }
 }
@@ -213,5 +214,11 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
   console.log('Leads per tab:', bySeg);
   console.log('Daily Summary:', summary);
   console.log('Discovery History rows:', data.history.length);
+  // Start over: leads and read articles go, settings and the email log stay.
+  vm.runInContext('resetLeads()', ctx);
+  data = post({ token, action: 'data' });
+  assert.strictEqual(Object.values(data.leads).flat().length, 0, 'all leads removed');
+  assert.strictEqual(data.emailLog.length, 1, 'email log kept');
+  assert.strictEqual(data.state.cursor, 0, 'today restarts');
   console.log('All Apps Script simulation checks passed.');
 })().catch((e) => { console.error(e); process.exit(1); });
