@@ -9,7 +9,7 @@ const vm = require('vm');
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'apps-script', 'Code.gs'), 'utf8') +
-  ';this.h = { domainGuesses, nameOnPage, htmlToText, findEmails, findPhones, contactLinks, normalizeDomain, MEDIA_DOMAIN_RE, INDIA_RE, PARKED_RE };', ctx);
+  ';this.h = { domainGuesses, nameOnPage, htmlToText, findEmails, findPhones, contactLinks, findPeople, aboutLinks, normalizeDomain, MEDIA_DOMAIN_RE, INDIA_RE, PARKED_RE };', ctx);
 const H = ctx.h;
 const UA = 'Mozilla/5.0 (compatible; StowFlex lead research)';
 
@@ -46,7 +46,7 @@ async function findSite(name) {
 
 (async () => {
   const leads = JSON.parse(fs.readFileSync(path.join(__dirname, 'live-sample.json'), 'utf8'));
-  const t = { companies: 0, sites: 0, emails: 0, ownDomainEmails: 0, phones: 0 };
+  const t = { companies: 0, sites: 0, emails: 0, ownDomainEmails: 0, phones: 0, names: 0 };
   for (const l of leads) {
     t.companies++;
     const site = await findSite(l.company);
@@ -63,6 +63,18 @@ async function findSite(name) {
         if (emails.length) break;
       }
     }
+    let people = H.findPeople(site.html, l.company);
+    if (!people.length) {
+      for (const u of H.aboutLinks(site.html, site.domain)) {
+        const p = await fetchPage(u);
+        if (!p) continue;
+        people = H.findPeople(p.html, l.company);
+        emails = emails.concat(H.findEmails(p.html, site.domain));
+        if (people.length) break;
+      }
+    }
+    if (people.length) t.names++;
+    if (process.argv.includes('--show')) console.log(site.domain, JSON.stringify(people), emails.slice(0, 2));
     if (emails.length) t.emails++;
     if (emails.some((e) => e.endsWith('@' + site.domain))) t.ownDomainEmails++;
     if (phones.length) t.phones++;

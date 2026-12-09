@@ -149,3 +149,6 @@ table.leads td:nth-child(2) { min-width: 150px; }
 .pre { white-space: pre-wrap; }
 .card.reply { background: var(--good-bg); border-color: transparent; margin-top: 10px; }
 @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
+.kv-line { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.kv-line > span:last-child { text-align: right; overflow-wrap: anywhere; }
+details summary { cursor: pointer; color: var(--text-2); margin-top: 6px; }

@@ -279,7 +279,7 @@
   }
 
   const EDITABLE = ['cities', 'queries_per_batch', 'lookback_days', 'run_hours', 'resurface_after_days', 'min_score_qualified', 'notify_email', 'dashboard_url',
-    'target_size', 'enrich_per_batch', 'sender_name', 'email_signature', 'pitch_line', 'daily_send_limit'];
+    'target_size', 'enrich_per_batch', 'sender_name', 'email_signature', 'daily_send_limit'];
   function settingsView() {
     const rows = (state.data.settings || []).filter((s) => !/^cursor_/.test(s.Key));
     const body = rows.map((s) => {
@@ -324,24 +324,54 @@
     (state.data.settings || []).forEach((r) => { m[r.Key] = r.Value; });
     return m;
   }
-  /** A starting draft: what the news said, one line about StowFlex, one question. Edit before sending. */
+  /** A starting draft: their news, what that growth usually brings, StowFlex's three strongest points, one ask. Edit before sending. */
   function draftFor(r) {
     const set = settingMap();
     const first = String(r['Decision Maker'] || '').trim().split(/\s+/)[0];
-    const subject = r['Email Subject'] || 'Storage and fulfilment for ' + r.Company;
+    const seg = r.Segment || '';
+    const load = /distribut/i.test(seg) ? 'more stock to hold and move to more customers'
+      : /manufactur/i.test(seg) ? 'more raw material and finished goods to store and dispatch'
+      : 'more orders to pack and ship, and more returns to handle';
+    const subject = r['Email Subject'] || 'Warehousing for ' + r.Company + ' as you grow';
     const body = r['Email Body'] || [
       first ? 'Hi ' + first + ',' : 'Hi ' + r.Company + ' team,',
       '',
-      'I saw the news: "' + r['Buying Signal'] + '"' + (r.Source ? ' (' + r.Source + ')' : '') + '. Congratulations.',
+      'I came across the news that ' + String(r['Buying Signal'] || '').replace(/\s+-\s+[^-]+$/, '') + '. Congratulations!',
       '',
-      'Growth like this usually means more stock to store and ship' + (r.City ? ' around ' + r.City : '') + '. ' + (set.pitch_line || ''),
+      'Growth like this usually means ' + load + (r.City ? ' around ' + r.City : '') + '. At StowFlex by StowNest we take that backend off your plate:',
       '',
-      'Would a short note on options and costs for ' + r.Company + ' be useful?',
+      '- Warehouse space that scales up or down with your monthly demand',
+      '- No security deposit and no long-term lock-in',
+      '- Inventory, inward/outward and returns managed for you, with simple billing',
+      '',
+      'Would a quick 15-minute call this week be useful? I can share options and costs for ' + r.Company + '.',
       '',
       'Regards,',
       set.sender_name || '',
     ].join('\n').trim();
     return { subject: subject, body: body };
+  }
+
+  /** What the agent found on the company's own site; editing is tucked away for corrections. */
+  function contactCard(r) {
+    const checked = /\[site-check \d{4}-\d{2}-\d{2}\]/.test(r.Notes || '');
+    const line = (label, v, missing) => '<div class="kv-line"><span class="muted">' + label + '</span><span>' + (v ? v : '<span class="muted">' + missing + '</span>') + '</span></div>';
+    const status = !checked && !r.Website
+      ? '<p class="small muted">The agent hasn\'t checked this company yet. It does so after each hourly batch, or press Find contacts at the top.</p>'
+      : '<p class="small muted">Found by the agent on the company\'s own website.' + (r['Decision Maker'] ? '' : ' The site names no owner or founder; the email goes to the company address.') + '</p>';
+    return '<div class="card"><h3>Contact</h3>' +
+      line('Person', r['Decision Maker'] ? esc(r['Decision Maker']) + (r.Title ? ' · ' + esc(r.Title) : '') : '', checked ? 'not named on the site' : 'not checked yet') +
+      line('Email', r['Business Email'] ? esc(r['Business Email']) + ' ' + pill(r['Email Status']) : '', checked ? 'none published' : 'not checked yet') +
+      line('Phone', esc(r.Phone), checked ? 'none published' : 'not checked yet') +
+      line('Website', r.Website ? link(r.Website) : '', checked ? 'not found' : 'not checked yet') +
+      status +
+      '<details class="small"><summary>Correct something</summary><div class="grid-2" style="margin-top:10px">' +
+      '<label>Person<input id="c-dm" value="' + esc(r['Decision Maker']) + '"></label>' +
+      '<label>Title<input id="c-title" value="' + esc(r.Title) + '"></label>' +
+      '<label>Email<input id="c-email" type="email" value="' + esc(r['Business Email']) + '"></label>' +
+      '<label>Phone<input id="c-phone" value="' + esc(r.Phone) + '"></label>' +
+      '<label class="span2">Website<input id="c-web" value="' + esc(r.Website) + '" placeholder="https://"></label></div>' +
+      '<div class="row-actions"><button class="btn" id="c-save">Save</button></div></details></div>';
   }
 
   function openLead(id) {
@@ -361,7 +391,7 @@
       emailBox = '<div class="card"><h3>Email</h3><p class="muted">This lead is marked ' + esc(r['Outreach Status']) + ', so it cannot be emailed.</p></div>';
     } else {
       emailBox = '<div class="card"><h3>Email</h3>' +
-        '<label>To<input id="e-to" type="email" value="' + esc(r['Business Email']) + '" placeholder="Find or type an email address"></label>' +
+        '<label>To<input id="e-to" type="email" value="' + esc(r['Business Email']) + '" placeholder="No email found yet"></label>' +
         '<label style="margin-top:10px">Subject<input id="e-subject" value="' + esc(draft.subject) + '"></label>' +
         '<label style="margin-top:10px">Message<textarea id="e-body" rows="11">' + esc(draft.body) + '</textarea></label>' +
         '<p class="muted small">Sent from your Gmail. Your signature and a one-line "reply no and I won\'t write again" are added. ' + esc((snd.sentToday || 0) + ' of ' + (snd.limit || 20)) + ' sent today.</p>' +
@@ -371,14 +401,7 @@
       '<h3 id="drawer-title">' + esc(r.Company) + '</h3>' +
       '<div class="muted">' + (r.Website ? link(r.Website) : 'Website not found yet') + '</div>' +
       '<div class="card" style="margin-top:16px"><div class="small muted">Buying signal</div><div style="margin:4px 0 6px">' + esc(r['Buying Signal']) + '</div>' + link(r['Evidence URL'], 'Open the evidence') + '</div>' +
-      '<div class="card"><h3>Contact</h3><div class="grid-2">' +
-      '<label>Person<input id="c-dm" value="' + esc(r['Decision Maker']) + '" placeholder="Owner, founder, MD"></label>' +
-      '<label>Title<input id="c-title" value="' + esc(r.Title) + '"></label>' +
-      '<label>Email<input id="c-email" type="email" value="' + esc(r['Business Email']) + '"></label>' +
-      '<label>Phone<input id="c-phone" value="' + esc(r.Phone) + '"></label>' +
-      '<label class="span2">Website<input id="c-web" value="' + esc(r.Website) + '" placeholder="https://"></label></div>' +
-      '<p class="muted small">Found on the company\'s own website where possible. Add the owner\'s name from LinkedIn or a call.</p>' +
-      '<div class="row-actions"><button class="btn" id="c-save">Save contact</button></div></div>' +
+      contactCard(r) +
       emailBox +
       '<dl class="kv">' + fields.map((f) => '<dt>' + esc(f) + '</dt><dd>' + (f === 'Email Status' ? pill(r[f]) : esc(r[f])) + '</dd>').join('') + '</dl>' +
       '<label>Qualification<select id="d-qual">' + QUALIFICATION.map((q) => '<option' + (q === r.Qualification ? ' selected' : '') + '>' + esc(q) + '</option>').join('') + '</select></label>' +

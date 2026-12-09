@@ -572,6 +572,71 @@ function contactLinks(html, domain) {
   return out;
 }
 
+// Decision-maker titles, best first. A name is kept only when the page puts it right next to one.
+const PERSON_TITLES = [
+  ['founder & ceo', 'Founder & CEO'], ['co-founder & ceo', 'Co-founder & CEO'], ['founder and ceo', 'Founder & CEO'],
+  ['managing director', 'Managing Director'], ['proprietor', 'Proprietor'], ['owner', 'Owner'], ['chairman', 'Chairman'],
+  ['co-founder', 'Co-founder'], ['cofounder', 'Co-founder'], ['founder', 'Founder'], ['ceo', 'CEO'],
+  ['director', 'Director'], ['partner', 'Partner'], ['head of operations', 'Head of Operations'],
+  ['supply chain head', 'Supply Chain Head'], ['head of supply chain', 'Head of Supply Chain'],
+];
+const NOT_A_NAME = /^(our|the|meet|about|team|contact|home|read|view|more|managing|director|founder|chairman|owner|board|message|from|with|and|we|us|india|private|limited|pvt|ltd|mr|mrs|ms|dr|shri|smt)$/i;
+
+/** People a page names next to a decision-maker title: [{name, title}], best title first. */
+function findPeople(html, company) {
+  // A "name" that shares a word with the company ("Blur India, Owner") is the brand, not a person.
+  const brand = String(company || '').toLowerCase().split(/[^a-z]+/).filter((w) => w.length >= 3);
+  const text = decodeEntities(String(html || '').slice(0, 400000)
+    .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<(br|p|div|li|h[1-6]|td|span|strong|b)[^>]*>/gi, ' | ')
+    .replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ');
+  const NAME = "((?:(?:Mr|Mrs|Ms|Dr|Shri|Smt)\\.?\\s+)?[A-Z][a-z]+(?:\\s+[A-Z]\\.?)?(?:\\s+[A-Z][a-z]+){1,2})";
+  const found = [];
+  const add = (raw, label, rank) => {
+    const name = raw.replace(/^(Mr|Mrs|Ms|Dr|Shri|Smt)\.?\s+/i, '').trim();
+    const words = name.split(/\s+/);
+    if (words.length < 2 || words.some((w) => NOT_A_NAME.test(w.replace(/\.$/, '')))) return;
+    if (words.some((w) => brand.indexOf(w.toLowerCase()) >= 0)) return;
+    if (!/^[A-Z]/.test(name) || words.some((w) => w.length > 15)) return;
+    if (!found.some((f) => f.name === name)) found.push({ name: name, title: label, rank: rank });
+  };
+  // "Name, Title" (the usual team card) first, for every title; "Title: Name" only for names not yet seen.
+  const pass = [[], []];
+  PERSON_TITLES.forEach(([key, label], rank) => {
+    // The title in any case, the name in Title Case: only the title is case-blind.
+    const t = key.split('').map((ch) => (/[a-z]/.test(ch) ? '[' + ch + ch.toUpperCase() + ']' : ch)).join('')
+      .replace(/&/g, '(?:&|[aA][nN][dD])').replace(/\s+/g, '\\s+');
+    const res = [
+      new RegExp(NAME + '\\s*(?:[,\\-–|:(]|\\|)?\\s*(?:\\|\\s*)?(?:[tT]he\\s+)?' + t + '\\b', 'g'),
+      new RegExp('\\b' + t + '\\s*(?:[,\\-–|:]|\\|)?\\s*(?:\\|\\s*)?' + NAME, 'g'),
+    ];
+    res.forEach((re, i) => {
+      let m;
+      while ((m = re.exec(text)) !== null) pass[i].push([m[1], label, rank]);
+    });
+  });
+  pass[0].concat(pass[1]).forEach((p) => add(p[0], p[1], p[2]));
+  const by = new RegExp('[fF]ounded\\s+by\\s+' + NAME + '(?:\\s+and\\s+' + NAME + ')?', 'g');
+  let fm;
+  while ((fm = by.exec(text)) !== null) { add(fm[1], 'Founder', 9); if (fm[2]) add(fm[2], 'Founder', 9); }
+  return found.sort((a, b) => a.rank - b.rank).slice(0, 3).map((f) => ({ name: f.name, title: f.title }));
+}
+
+/** Links to a site's about, team or leadership page, on the same site. */
+function aboutLinks(html, domain) {
+  const out = [];
+  const re = /href=["']([^"'#]*(about|team|leadership|founder|our-story|who-we-are|management)[^"'#]*)["']/gi;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null && out.length < 2) {
+    let u = m[1];
+    if (/^\/\//.test(u)) u = 'https:' + u;
+    else if (!/^https?:/i.test(u)) u = 'https://' + domain + (u.charAt(0) === '/' ? '' : '/') + u;
+    if (normalizeDomain(u) === domain && out.indexOf(u) < 0) out.push(u);
+  }
+  if (!out.length) out.push('https://' + domain + '/about-us', 'https://' + domain + '/about');
+  return out;
+}
+
 // ── Sheet access ──────────────────────────────────────────────────────────
 
 function ss_() { return SpreadsheetApp.getActive(); }
@@ -911,14 +976,14 @@ function runBatch_(trigger, maxQueries) {
     }
     addToSummary_(today, s, totals);
     // Then find websites, emails and phones, within the time Apps Script allows.
-    let contacts = { checked: 0, found: 0, emails: 0 };
+    let contacts = { checked: 0, found: 0, emails: 0, people: 0 };
     if (trigger !== 'test') {
       const per = trigger === 'manual' ? 3 : Number(s.enrich_per_batch) || 6;
       contacts = enrichLeads_(per, started + (trigger === 'manual' ? 120000 : 270000));
     }
     const msg = fmtDateTime_(now) + ': ' + totals.searches + ' searches, ' + totals.articles +
       ' new articles, ' + totals.fresh + ' new leads, ' + totals.dupes + ' known, ' + totals.errors + ' errors' +
-      (contacts.checked ? '; contacts: ' + contacts.found + ' of ' + contacts.checked + ' websites, ' + contacts.emails + ' emails' : '');
+      (contacts.checked ? '; contacts: ' + contacts.found + ' of ' + contacts.checked + ' websites, ' + contacts.emails + ' emails, ' + contacts.people + ' names' : '');
     setSetting_('last_run', msg);
     return { ok: true, message: msg, done: trigger !== 'test' && cursor + batch.length >= queries.length };
   } finally {
@@ -1000,7 +1065,7 @@ function enrichLeads_(limit, deadline) {
     cands.push({ tab: tab, r: r });
   }));
   cands.sort((a, b) => (Number(b.r['Lead Score']) || 0) - (Number(a.r['Lead Score']) || 0));
-  const out = { checked: 0, found: 0, emails: 0 };
+  const out = { checked: 0, found: 0, emails: 0, people: 0 };
   for (const c of cands.slice(0, limit)) {
     if (Date.now() > deadline) break;
     out.checked++;
@@ -1022,6 +1087,23 @@ function enrichLeads_(limit, deadline) {
           if (emails.length) break;
         }
       }
+      // The person: homepage first, then the about/team page.
+      let people = findPeople(site.html, r.Company);
+      if (!people.length && !r['Decision Maker']) {
+        for (const u of aboutLinks(site.html, site.domain)) {
+          if (Date.now() > deadline) break;
+          const page = fetchPage_(u);
+          if (!page) continue;
+          people = findPeople(page.html, r.Company);
+          findEmails(page.html, site.domain).forEach((e) => { if (emails.indexOf(e) < 0) emails.push(e); });
+          if (people.length) break;
+        }
+      }
+      if (people.length && !r['Decision Maker']) {
+        out.people++;
+        upd['Decision Maker'] = people[0].name;
+        upd.Title = people[0].title;
+      }
       upd.Website = site.url;
       upd.Domain = site.domain;
       if (emails.length && !r['Business Email']) {
@@ -1033,7 +1115,8 @@ function enrichLeads_(limit, deadline) {
       upd['Lead Score'] = Math.min(100, (Number(r['Lead Score']) || 0) + 5);
       note = '[site-check ' + today + '] ' + site.domain + ' names the company on its homepage' +
         (siteWords(r.Company).filter((w) => GENERIC_WORDS.indexOf(w) < 0).length < 2 ? ' (short name: check it is the same company)' : '') +
-        '. ' + (emails.length ? 'Email published on the site' + (emails.length > 1 ? ' (also ' + emails.slice(1, 3).join(', ') + ')' : '') + '.' : 'No email published on the site.');
+        '. ' + (emails.length ? 'Email published on the site' + (emails.length > 1 ? ' (also ' + emails.slice(1, 3).join(', ') + ')' : '') + '.' : 'No email published on the site.') +
+        (people.length ? ' Named on the site: ' + people.map((x) => x.name + ' (' + x.title + ')').join(', ') + '.' : ' No owner or founder named on the site.');
     } else {
       note = '[site-check ' + today + '] No website found by name.';
     }
@@ -1238,7 +1321,7 @@ function handle_(body) {
     const s = settings_();
     const out = withLock_(() => enrichLeads_(Math.min(Number(s.enrich_per_batch) || 6, 5), Date.now() + 150000));
     if (out.ok === false) return out;
-    return { ok: true, message: 'Checked ' + out.checked + ' companies: ' + out.found + ' websites, ' + out.emails + ' emails.' };
+    return { ok: true, message: 'Checked ' + out.checked + ' companies: ' + out.found + ' websites, ' + out.emails + ' emails, ' + out.people + ' names.' };
   }
   if (action === 'updateSetting') {
     if (EDITABLE_SETTINGS.indexOf(body.key) < 0) return { ok: false, error: 'That setting is not editable here.' };
