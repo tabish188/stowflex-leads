@@ -9,7 +9,7 @@
     'Warehousing Need', 'StowFlex Service', 'Decision Maker', 'Title', 'Business Email', 'Email Status',
     'Lead Score', 'Qualification', 'Outreach Status', 'First Discovered', 'Last Signal Date',
     'Last Updated', 'Notes', 'Sellbird ID', 'Phone', 'Email Subject', 'Email Body', 'Sent At', 'Thread ID',
-    'Replied At', 'Reply Snippet'];
+    'Replied At', 'Reply Snippet', 'Score Breakdown'];
   const QUALIFICATION = ['New', 'New Signal', 'Needs Review', 'Qualified', 'Rejected'];
   const OUTREACH = ['Not Contacted', 'Draft Ready', 'Sent', 'Replied', 'Interested', 'Not Interested', 'Bounced', 'Do Not Email'];
   const CITIES = ['Bangalore', 'Chennai', 'Hyderabad', 'Coimbatore', 'Mumbai', 'Pune', 'Delhi NCR', 'Kolkata'];
@@ -248,7 +248,7 @@
     if (view === 'all') cols.splice(2, 0, ['Segment', 'Segment']);
     const head = '<tr>' + cols.map(([k, l]) => '<th data-sort="' + esc(k) + '">' + esc(l) + (state.sort.key === k ? (state.sort.dir < 0 ? ' ↓' : ' ↑') : '') + '</th>').join('') + '</tr>';
     const body = shown.map((r) => '<tr class="clickable" data-lead="' + esc(r['Lead ID']) + '">' + cols.map(([k]) => {
-      if (k === 'Lead Score') return '<td class="num score">' + esc(r[k]) + '</td>';
+      if (k === 'Lead Score') return '<td class="num score" title="' + esc(String(r['Score Breakdown'] || '').split(' · ').join(', ')) + '">' + esc(r[k]) + '</td>';
       if (k === 'Company') return '<td><strong>' + esc(r.Company) + '</strong><div class="sub">' + (r.Website ? link(r.Website, r.Domain || r.Website) : 'website not found yet') + ' · ' + esc(r.Industry) + '</div></td>';
       if (k === 'Buying Signal') return '<td class="signal">' + link(r['Evidence URL'], r['Buying Signal']) + '<div class="sub">' + esc(r.Source) + ' · ' + esc(r['Evidence Date']) + '</div></td>';
       if (k === 'Decision Maker') {
@@ -352,6 +352,25 @@
     return { subject: subject, body: body };
   }
 
+  /** Why the lead has its score: one line per reason, with its points. */
+  function scoreCard(r) {
+    const parts = String(r['Score Breakdown'] || '').split(' · ').filter(Boolean).map((p) => {
+      const m = /^(.*)\s([+-]\d+)$/.exec(p);
+      return m ? [m[1], m[2]] : [p, ''];
+    });
+    const rows = parts.length
+      ? parts.map((p) => '<div class="kv-line"><span>' + esc(p[0]) + '</span><span class="num' + (/^-/.test(p[1]) ? ' neg' : '') + '">' + esc(p[1]) + '</span></div>').join('')
+      : '<p class="small muted">This lead was found before scores were explained.</p>';
+    return '<div class="card"><h3>Score ' + esc(r['Lead Score']) + ' / 100</h3>' + rows +
+      '<details class="small"><summary>How the score works</summary><div class="small muted" style="margin-top:8px;line-height:1.6">' +
+      'Buying signal in the news: warehouse 35, new plant or unit 32, distribution 30, warehouse hiring 28, funding 22, expansion 20.<br>' +
+      'How recent: up to 14 days +15, 30 days +10, 90 days +5.<br>' +
+      'City named in the headline +10, only from the search +5.<br>' +
+      'Small company or MSME in the news +10 (large companies are skipped). Clear industry +5.<br>' +
+      'Found on its website later: website +5, email +10, phone +5, owner or founder named +5.<br>' +
+      'Below ' + esc(settingMap().min_score_qualified || 40) + ' it is marked Needs Review.</div></details></div>';
+  }
+
   /** What the agent found on the company's own site; editing is tucked away for corrections. */
   function contactCard(r) {
     const checked = /\[site-check \d{4}-\d{2}-\d{2}\]/.test(r.Notes || '');
@@ -401,6 +420,7 @@
       '<h3 id="drawer-title">' + esc(r.Company) + '</h3>' +
       '<div class="muted">' + (r.Website ? link(r.Website) : 'Website not found yet') + '</div>' +
       '<div class="card" style="margin-top:16px"><div class="small muted">Buying signal</div><div style="margin:4px 0 6px">' + esc(r['Buying Signal']) + '</div>' + link(r['Evidence URL'], 'Open the evidence') + '</div>' +
+      scoreCard(r) +
       contactCard(r) +
       emailBox +
       '<dl class="kv">' + fields.map((f) => '<dt>' + esc(f) + '</dt><dd>' + (f === 'Email Status' ? pill(r[f]) : esc(r[f])) + '</dd>').join('') + '</dl>' +

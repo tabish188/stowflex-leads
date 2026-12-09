@@ -214,6 +214,7 @@ const post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.string
   console.log('Leads per tab:', bySeg);
   console.log('Daily Summary:', summary);
   console.log('Discovery History rows:', data.history.length);
+  assert.ok(all.every((l) => /news +d+/.test(l['Score Breakdown'])), 'every lead explains its score');
   // Start over: leads and read articles go, settings and the email log stay.
   vm.runInContext('resetLeads()', ctx);
   data = post({ token, action: 'data' });

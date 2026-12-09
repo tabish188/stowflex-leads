@@ -33,7 +33,7 @@ const LEAD_HEADERS = [
   'Outreach Status', 'First Discovered', 'Last Signal Date', 'Last Updated',
   'Notes', 'Sellbird ID',
   // Added later: always appended at the end so older sheets keep their columns.
-  'Phone', 'Email Subject', 'Email Body', 'Sent At', 'Thread ID', 'Replied At', 'Reply Snippet',
+  'Phone', 'Email Subject', 'Email Body', 'Sent At', 'Thread ID', 'Replied At', 'Reply Snippet', 'Score Breakdown',
 ];
 const EMAIL_LOG_HEADERS = [
   'Time', 'Lead ID', 'Company', 'To', 'Subject', 'Status', 'Thread ID', 'Replied At', 'Reply Snippet',
@@ -363,18 +363,34 @@ function ageDays(date, now) {
   return Math.floor((now.getTime() - date.getTime()) / 86400000);
 }
 
+/**
+ * The score, out of 100, as the reasons that make it up: [[reason, points]].
+ *   Buying signal (what the news says)    20-35
+ *   How recent the news is                 0-15
+ *   City named in the news (or search)     5-10
+ *   Small company / MSME in the news       +10   (large: -25)
+ *   Clear industry                          +5
+ *   Contacts found later on its website    up to +25 (website 5, email 10, phone 5, person 5)
+ */
+function scoreParts(lead, now) {
+  const parts = [];
+  parts.push([String(lead.signalType || 'Signal') + ' news', lead.signalStrength || 0]);
+  const age = lead.evidenceDate ? ageDays(lead.evidenceDate, now) : null;
+  if (age === null) parts.push(['News date unknown', 0]);
+  else parts.push(['News ' + age + ' days old', age <= 14 ? 15 : age <= 30 ? 10 : age <= 90 ? 5 : 0]);
+  if (lead.city) parts.push(lead.cityFromHeadline ? [lead.city + ' named in the news', 10] : [lead.city + ' from the search, not the headline', 5]);
+  if (lead.size === 'Small') parts.push(['Small company in the news', 10]);
+  if (lead.size === 'Large') parts.push(['Large company', -25]);
+  if (lead.industry && !/^(Consumer Goods|Consumer Brand|Wholesale & Distribution)$/.test(lead.industry)) parts.push(['Clear industry (' + lead.industry + ')', 5]);
+  if (lead.website) parts.push(['Website found', 5]);
+  if (lead.email) parts.push(['Email found', 10]);
+  return parts;
+}
+function scoreText(parts) {
+  return parts.map((p) => p[0] + ' ' + (p[1] >= 0 ? '+' : '') + p[1]).join(' · ');
+}
 function scoreLead(lead, now) {
-  let s = lead.signalStrength || 0;
-  if (lead.segment) s += 8;
-  if (lead.industry && !/^(Consumer Goods|Consumer Brand|Wholesale & Distribution)$/.test(lead.industry)) s += 7;
-  if (lead.city) s += lead.cityFromHeadline ? 15 : 8;
-  const age = lead.evidenceDate ? ageDays(lead.evidenceDate, now) : 999;
-  s += age <= 14 ? 15 : age <= 30 ? 10 : age <= 90 ? 5 : 0;
-  if (lead.company) s += 10;
-  if (lead.website) s += 5;
-  if (lead.emailStatus === 'verified') s += 5;
-  if (lead.size === 'Large') s -= 25;
-  if (lead.size === 'Small') s += 10;
+  const s = scoreParts(lead, now).reduce((t, p) => t + p[1], 0);
   return Math.max(0, Math.min(100, s));
 }
 
@@ -430,6 +446,7 @@ function analyzeItem(item, query, now, lookbackDays, targetSize) {
     sizeNote: size[0] ? size[0] + ' (' + size[1] + ')' : '',
   };
   lead.score = scoreLead(lead, now);
+  lead.scoreWhy = scoreText(scoreParts(lead, now));
   return { lead: lead };
 }
 
@@ -976,7 +993,7 @@ function runBatch_(trigger, maxQueries) {
           'Last Signal Date': lead.evidenceDate ? fmtDate_(lead.evidenceDate) : '',
           'Last Updated': fmtDateTime_(now), 'Notes': '', 'Sellbird ID': '',
           'Phone': '', 'Email Subject': '', 'Email Body': '', 'Sent At': '', 'Thread ID': '',
-          'Replied At': '', 'Reply Snippet': '',
+          'Replied At': '', 'Reply Snippet': '', 'Score Breakdown': lead.scoreWhy,
         };
         newLeads[tab].push(row);
         index.byName[nameKey] = { tab: tab, row: -1, pending: row, signalType: lead.signalType, lastSignal: row['Last Signal Date'], notes: '' };
@@ -1131,7 +1148,16 @@ function enrichLeads_(limit, deadline) {
         upd['Email Status'] = FREE_MAIL_RE.test(emails[0]) ? 'on site (free mailbox)' : 'on site';
       }
       if (phones.length && !r.Phone) upd.Phone = "'" + phones.slice(0, 2).join(' / ');
-      upd['Lead Score'] = Math.min(100, (Number(r['Lead Score']) || 0) + 5);
+      // Points only for what this check newly found, so a re-check never counts twice.
+      const gain = [];
+      if (!r.Website) gain.push(['Website found', 5]);
+      if (emails.length && !r['Business Email']) gain.push(['Email found', 10]);
+      if (phones.length && !r.Phone) gain.push(['Phone found', 5]);
+      if (people.length && !r['Decision Maker']) gain.push(['Person named (' + people[0].title + ')', 5]);
+      if (gain.length) {
+        upd['Lead Score'] = Math.min(100, (Number(r['Lead Score']) || 0) + gain.reduce((t, g) => t + g[1], 0));
+        upd['Score Breakdown'] = (r['Score Breakdown'] ? r['Score Breakdown'] + ' · ' : '') + scoreText(gain);
+      }
       note = '[site-check ' + today + '] ' + site.domain + ' names the company on its homepage' +
         (siteWords(r.Company).filter((w) => GENERIC_WORDS.indexOf(w) < 0).length < 2 ? ' (short name: check it is the same company)' : '') +
         '. ' + (emails.length ? 'Email published on the site' + (emails.length > 1 ? ' (also ' + emails.slice(1, 3).join(', ') + ')' : '') + '.' : 'No email published on the site.') +
